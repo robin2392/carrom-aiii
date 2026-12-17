@@ -1,0 +1,27 @@
+{
+ "version": 2,
+ "chunks": 1,
+ "iter_end": 62,
+ "spent_usd": 0.245,
+ "planner_eval": {
+  "boards": 240,
+  "turn_points": 46.327,
+  "pot_rate": 0.7948,
+  "foul_rate": 0.002,
+  "shots_per_turn": 4.162
+ },
+ "last_eval": {
+  "boards": 240,
+  "turn_points": 16.95,
+  "pot_rate": 0.5883,
+  "foul_rate": 0.0336,
+  "shots_per_turn": 2.358
+ },
+ "geo_eval": {
+  "boards": 240,
+  "turn_points": 15.496,
+  "pot_rate": 0.5699,
+  "foul_rate": 0.0195,
+  "shots_per_turn": 2.354
+ }
+}

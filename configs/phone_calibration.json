@@ -1,0 +1,28 @@
+{
+  "devices": {
+    "ZD222JMCCV_720x1600": {
+      "screen_w": 720,
+      "screen_h": 1600,
+      "board_left": 13,
+      "board_top": 485,
+      "board_width": 688,
+      "board_height": 692,
+      "slider_x_min": 151,
+      "slider_x_max": 561,
+      "slider_y": 1425,
+      "top_slider_y": 263
+    },
+    "ZA223GP8SK_1272x2772": {
+      "screen_w": 1272,
+      "screen_h": 2772,
+      "board_left": 22,
+      "board_top": 816,
+      "board_width": 1229,
+      "board_height": 1227,
+      "slider_x_min": 285,
+      "slider_x_max": 988,
+      "slider_y": 2459,
+      "top_slider_y": 328
+    }
+  }
+}

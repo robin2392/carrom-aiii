@@ -1,0 +1,20 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local secrets & runtime logs/scratch
+data/settings.json
+data/*.log
+data/recordings/
+data/failed_recordings/
+data/phone_frames/
+data/last_shot.png
+data/emu_probe_*.png
+*.tmp

@@ -1,0 +1,12 @@
+{
+  "screen_w": 1080,
+  "screen_h": 2400,
+  "board_left": 31,
+  "board_top": 709,
+  "board_width": 1013,
+  "board_height": 1017,
+  "slider_x_min": 238,
+  "slider_x_max": 842,
+  "slider_y": 2155,
+  "top_slider_y": 342
+}

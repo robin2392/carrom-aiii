@@ -1,0 +1,20 @@
+{
+ "bc_jobs": 2,
+ "chunks": 1,
+ "iter_end": 240,
+ "spent_usd": 0.507,
+ "planner_eval": {
+  "boards": 240,
+  "turn_points": 46.327,
+  "pot_rate": 0.7948,
+  "foul_rate": 0.002,
+  "shots_per_turn": 4.162
+ },
+ "last_eval": {
+  "boards": 240,
+  "turn_points": 1.779,
+  "pot_rate": 0.2244,
+  "foul_rate": 0.0231,
+  "shots_per_turn": 1.262
+ }
+}

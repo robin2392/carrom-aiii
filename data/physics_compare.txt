@@ -1,0 +1,33 @@
+Shots replayed: 319  (skipped: {'foul': 76, 'obscured': 0, 'unsettled': 0, 'coin_returned': 31, 'no_motion': 31})
+
+== ALL SHOTS ==
+variant                              board err pots agree pot/no-pot   coin dir err
+OLD (models/physics.json)                23.51      68.7%      71.2%    23.9 deg (n=185)   (n=319)
+NEW delhi_lounge, gate                   23.80      68.7%      71.8%    23.7 deg (n=185)   (n=319)
+NEW delhi_lounge, radius only            23.69      69.0%      72.1%    23.7 deg (n=185)   (n=319)
+NEW standard (small holes), gate         24.05      70.8%      74.0%    23.7 deg (n=185)   (n=319)
+
+== CROWDED (>= 14 coins) ==
+variant                              board err pots agree pot/no-pot   coin dir err
+OLD (models/physics.json)                34.00      69.7%      71.7%    25.7 deg (n=51)   (n=99)
+NEW delhi_lounge, gate                   34.47      70.7%      71.7%    25.4 deg (n=51)   (n=99)
+NEW delhi_lounge, radius only            34.17      71.7%      72.7%    25.4 deg (n=51)   (n=99)
+NEW standard (small holes), gate         34.99      70.7%      71.7%    25.4 deg (n=51)   (n=99)
+
+== SPARSE (< 14 coins) ==
+variant                              board err pots agree pot/no-pot   coin dir err
+OLD (models/physics.json)                18.79      68.2%      70.9%    23.2 deg (n=134)   (n=220)
+NEW delhi_lounge, gate                   18.99      67.7%      71.8%    23.0 deg (n=134)   (n=220)
+NEW delhi_lounge, radius only            18.98      67.7%      71.8%    23.0 deg (n=134)   (n=220)
+NEW standard (small holes), gate         19.13      70.9%      75.0%    23.0 deg (n=134)   (n=220)
+
+== MEASURED LAUNCH (real striker direction + speed from the clip; n=65) ==
+variant                              board err pots agree pot/no-pot   coin dir err
+OLD (models/physics.json)                21.66      80.0%      80.0%
+NEW delhi_lounge, gate                   20.86      72.3%      73.8%
+NEW delhi_lounge, radius only            20.55      72.3%      73.8%
+NEW standard (small holes), gate         20.84      76.9%      78.5%
+
+NEW delhi_lounge, gate: better than OLD on 95 shots, worse on 97
+NEW delhi_lounge, radius only: better than OLD on 98 shots, worse on 93
+NEW standard (small holes), gate: better than OLD on 93 shots, worse on 105

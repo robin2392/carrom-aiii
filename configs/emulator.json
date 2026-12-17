@@ -1,0 +1,21 @@
+{
+  "devices": {
+    "emulator-5554_900x1600": {
+      "x_sign": 1.0,
+      "knob_k": 14.34783649805893,
+      "table": "delhi_lounge",
+      "pull_fit": [
+        -0.4224408312877954,
+        0.0072168381116758966
+      ],
+      "pull_fit_rms": 0.012268387377423518,
+      "pull_fit_n": 372,
+      "touch_offset": [
+        2.5450694342009488,
+        -0.45944582181609
+      ],
+      "touch_offset_n": 40,
+      "slider_px_per_unit": 11.48
+    }
+  }
+}

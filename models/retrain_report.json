@@ -1,0 +1,33 @@
+{
+ "backend": "daytona",
+ "rounds": [
+  {
+   "label": "round 1 self-play (old v9 net)",
+   "samples": 51558,
+   "turns": 25955,
+   "shots": 51558,
+   "pots": 25528,
+   "fouls": 438,
+   "points": 295235.0
+  },
+  {
+   "label": "round 2 self-play (new net)",
+   "samples": 52068,
+   "turns": 26288,
+   "shots": 52068,
+   "pots": 25551,
+   "fouls": 421,
+   "points": 300947.0
+  },
+  {
+   "label": "eval (new net)",
+   "samples": 25936,
+   "turns": 13128,
+   "shots": 25936,
+   "pots": 12716,
+   "fouls": 184,
+   "points": 148507.5
+  }
+ ],
+ "spent_usd": 2.79
+}

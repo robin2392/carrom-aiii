@@ -1,0 +1,759 @@
+"""Simulation-based shot planner for live play.
+
+Before every real shot, simulate many candidate actions in the (calibrated) 2D physics
+sim, each several times with small execution noise, and pick the one with the best
+expected outcome. If the sim matches the phone, this gives strong play immediately
+with no learning on the phone.
+
+Candidates come from:
+  - the geometric prior's shot and perturbations around it
+  - ShotNet proposals (several distinct shots from the learned network)
+  - per-target geometric priors (aim at each of the most promising coins) + perturbations
+  - WIDE search: hundreds of shots spread over the whole action space (any striker spot,
+    angle, power), so banks / combinations / kiss shots are found by simulation even though
+    nothing aims for them explicitly. The best screened shots are refined (cross-entropy
+    style, shrinking noise), then the top few are re-tested with noisy rollouts so fragile
+    trick shots that only work with perfect execution lose to reliable ones.
+
+Everything runs in the player's canonical frame (shooter at the bottom).
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+import math
+import time
+from typing import Sequence
+
+import numpy as np
+
+from carrom_rl.config import BoardConfig, RewardConfig
+from carrom_rl.game_physics import make_world
+from carrom_rl.physics import PhysicsWorld, PieceType
+from carrom_rl.prior import combine_with_residual, compute_prior_and_features
+from carrom_rl.state_encoder import (
+    compute_vision_reward,
+    decode_action,
+    encode_action,
+    encode_board_state,
+    nearest_pocket_dist,
+)
+
+Point = tuple[float, float]
+
+# Default execution noise (baseline_pos, angle_rad, power). The planner actually uses
+# cfg.exec_noise, which the learner fits to real shots (carrom_rl/exec_noise.py).
+EXEC_NOISE = BoardConfig().exec_noise
+
+
+@dataclass
+class Board:
+    own: list[Point]
+    opp: list[Point]
+    queen: Point | None
+    must_cover: bool
+
+
+def rotate_board(board: Board) -> Board:
+    """The same board seen from the other side (shooter at the bottom): 180-degree rotation,
+    own and opponent swapped. Used to value the position for the opponent after our shot."""
+    rot = lambda pts: [(1.0 - float(x), 1.0 - float(y)) for x, y in pts]  # noqa: E731
+    q = None if board.queen is None else (1.0 - float(board.queen[0]), 1.0 - float(board.queen[1]))
+    return Board(own=rot(board.opp), opp=rot(board.own), queen=q, must_cover=board.must_cover)
+
+
+def lookahead_kwargs(settings: dict) -> dict:
+    """ShotPlanner keyword arguments for the strategy lookahead, from data/settings.json."""
+    if not bool(settings.get("lookahead", True)):
+        return {"lookahead_k": 0}
+    return {
+        "lookahead_k": max(0, int(settings.get("lookahead_k", 10))),
+        "lookahead_samples": max(1, int(settings.get("lookahead_samples", 120))),
+        "opp_denial_weight": float(settings.get("opp_denial_weight", 1.0)),
+        "strategy": str(settings.get("strategy", "v2")),
+    }
+
+
+@dataclass
+class PlanResult:
+    action: np.ndarray            # normalized [-1, 1]^3 action to execute
+    expected_score: float
+    expected_pocketed: float
+    foul_prob: float
+    prior_score: float            # expected score of the plain geometric prior shot (for comparison)
+    source: str                   # "prior", "prior+noise", "target#k", "net#k", "wide", "...+refine"
+    n_candidates: int
+    seconds: float
+    shot_type: str = ""           # e.g. "direct", "combo", "bank x2", "bank x1 + combo", "no pot"
+    # best robust shots: [(action, expected score)], best first (used as ShotNet training targets)
+    alternatives: list | None = None
+    # strategy lookahead (all 0 / False when lookahead is off):
+    my_next_value: float = 0.0    # best expected score on my next turn (turn continues)
+    opp_next_value: float = 0.0   # opponent's best expected score after this shot (turn passes)
+    keeps_turn: bool = False      # noiseless sim: does this shot keep the turn?
+
+
+def _build_world(cfg: BoardConfig, board: Board) -> tuple[PhysicsWorld, list[int], list[int], int | None]:
+    pos: list[list[float]] = []
+    types: list[int] = []
+    for p in board.own:
+        pos.append([p[0], p[1]])
+        types.append(int(PieceType.PUCK))
+    for p in board.opp:
+        pos.append([p[0], p[1]])
+        types.append(int(PieceType.PUCK))
+    if board.queen is not None:
+        pos.append([board.queen[0], board.queen[1]])
+        types.append(int(PieceType.QUEEN))
+    w = make_world(cfg)   # game-exact sim unless data/settings.json says "physics_engine": "old"
+    w.reset(np.asarray(pos, dtype=np.float64).reshape(-1, 2), np.asarray(types, dtype=np.int32))
+    n_own, n_opp = len(board.own), len(board.opp)
+    own_idx = list(range(1, 1 + n_own))
+    opp_idx = list(range(1 + n_own, 1 + n_own + n_opp))
+    q_idx = (1 + n_own + n_opp) if board.queen is not None else None
+    return w, own_idx, opp_idx, q_idx
+
+
+def simulate_outcome(
+    cfg: BoardConfig,
+    board: Board,
+    baseline_pos: float,
+    angle_rad: float,
+    power: float,
+    reward_cfg: RewardConfig,
+    opp_penalty: float,
+) -> tuple[float, int, bool]:
+    """Simulate one shot; return (score, own_pocketed, striker_foul)."""
+    score, pk, foul, _, _ = simulate_full(cfg, board, baseline_pos, angle_rad, power, reward_cfg, opp_penalty)
+    return score, pk, foul
+
+
+def simulate_full(
+    cfg: BoardConfig,
+    board: Board,
+    baseline_pos: float,
+    angle_rad: float,
+    power: float,
+    reward_cfg: RewardConfig,
+    opp_penalty: float,
+) -> tuple[float, int, bool, Board, bool]:
+    """Simulate one shot; return (score, own_pocketed, foul, board_after, turn_continues)."""
+    w, own_idx, opp_idx, q_idx = _build_world(cfg, board)
+    res = w.shoot(baseline_pos, angle_rad, power)
+    post_own = [(float(w.pos[i, 0]), float(w.pos[i, 1])) for i in own_idx if w.active[i]]
+    post_q = (float(w.pos[q_idx, 0]), float(w.pos[q_idx, 1])) if (q_idx is not None and w.active[q_idx]) else None
+    opp_pocketed = sum(1 for i in opp_idx if not w.active[i])
+    foul = bool(res.striker_pocketed)
+    score, info = compute_vision_reward(
+        cfg,
+        pre_pucks=board.own,
+        post_pucks=post_own,
+        pre_queen=board.queen,
+        post_queen=post_q,
+        must_cover_before=board.must_cover,
+        striker_foul=foul,
+        reward_cfg=reward_cfg,
+    )
+    score -= opp_penalty * opp_pocketed
+    n_potted = len(board.own) - len(post_own)
+    post_opp = [(float(w.pos[i, 0]), float(w.pos[i, 1])) for i in opp_idx if w.active[i]]
+
+    # Carrom rule: you may not pot your LAST coin while the queen is still on the board ->
+    # the coin comes back to the centre and the turn ends (worth nothing).
+    if not foul and board.own and not post_own and post_q is not None:
+        score = reward_cfg.no_coin_pocketed - opp_penalty * opp_pocketed
+        after = Board(own=[(0.5, 0.5)], opp=post_opp, queen=post_q, must_cover=False)
+        return float(score), 0, False, after, False
+
+    # Queen: credit the pot right away (the +25 only arrives on the cover shot, which a
+    # one-shot search can't see), and take it back if the cover then fails.
+    if bool(info["next_must_cover"]):
+        score += reward_cfg.coin_pocketed
+    if board.must_cover and not bool(info["queen_covered"]):
+        score -= reward_cfg.coin_pocketed
+
+    cleared = not post_own and post_q is None
+    if cleared and not foul:
+        score += 15.0
+    after = Board(own=post_own, opp=post_opp, queen=post_q, must_cover=bool(info["next_must_cover"]))
+    cont = (not foul) and (not cleared) and (int(info["pucks_pocketed"]) > 0 or bool(info["queen_gone"]))
+    return float(score), n_potted, foul, after, cont
+
+
+N_COINS_PER_SIDE = 9
+CENTRE: Point = (0.5, 0.5)
+
+
+def _free_spot_near_centre(board: Board, cfg: BoardConfig) -> Point:
+    """Where the game puts a returned coin/queen: the centre, or the nearest free spot."""
+    pts = list(board.own) + list(board.opp) + ([board.queen] if board.queen is not None else [])
+    need = 2 * cfg.coin_radius + 1e-3
+    for r in np.linspace(0.0, 0.15, 31):
+        n = max(1, int(12 * r / 0.02))
+        for k in range(n):
+            a = 2 * math.pi * k / n
+            c = (0.5 + r * math.cos(a), 0.5 + r * math.sin(a))
+            if all((c[0] - x) ** 2 + (c[1] - y) ** 2 >= need * need for x, y in pts):
+                return c
+    return CENTRE
+
+
+def end_turn(cfg: BoardConfig, after: Board, foul: bool) -> Board:
+    """End-of-turn rules on the shooter's board (still the shooter's view): an uncovered queen
+    goes back to the centre; a foul returns one of the shooter's pocketed coins to the centre."""
+    b = Board(own=list(after.own), opp=list(after.opp), queen=after.queen, must_cover=after.must_cover)
+    if b.must_cover:
+        b = Board(own=b.own, opp=b.opp, queen=_free_spot_near_centre(b, cfg), must_cover=False)
+    if foul and len(b.own) < N_COINS_PER_SIDE:
+        b = Board(own=b.own + [_free_spot_near_centre(b, cfg)], opp=b.opp, queen=b.queen, must_cover=False)
+    return b
+
+
+def _after_chunk(payload: tuple) -> list[tuple]:
+    """Simulate (action, noise) pairs; return (score, own_potted, foul, turn_continues, board_after)."""
+    cfg, board, items, reward_cfg, opp_penalty = payload
+    out = []
+    for act, (nb, na, npw) in items:
+        b, a, p = decode_action(act, cfg)
+        s, k, f, after, cont = simulate_full(cfg, board, float(np.clip(b + nb, 0.0, 1.0)), a + na,
+                                             float(np.clip(p + npw, 0.1, 1.0)), reward_cfg, opp_penalty)
+        out.append((s - 0.5 * max(0.0, p - 0.65) ** 2, k, f, cont,
+                    (after.own, after.opp, after.queen, after.must_cover)))
+    return out
+
+
+_NET_CACHE: dict = {}
+
+
+def _worker_net(net_payload, cfg: BoardConfig):
+    """Build (once per process) the NumPy ShotNet from shipped weights."""
+    if net_payload is None:
+        return None
+    key, weights = net_payload
+    if key not in _NET_CACHE:
+        from carrom_rl.shotnet import NumpyShotNet
+
+        _NET_CACHE.clear()
+        _NET_CACHE[key] = NumpyShotNet(weights, cfg)
+    return _NET_CACHE[key]
+
+
+def _jitter_board(board: Board, sigma: float, rng: np.random.Generator) -> Board:
+    if sigma <= 0.0:
+        return board
+    j = lambda pts: [(float(np.clip(x + rng.normal(0.0, sigma), 0.03, 0.97)),
+                      float(np.clip(y + rng.normal(0.0, sigma), 0.03, 0.97))) for x, y in pts]  # noqa: E731
+    q = None
+    if board.queen is not None:
+        q = (float(np.clip(board.queen[0] + rng.normal(0.0, sigma), 0.03, 0.97)),
+             float(np.clip(board.queen[1] + rng.normal(0.0, sigma), 0.03, 0.97)))
+    return Board(own=j(board.own), opp=j(board.opp), queen=q, must_cover=board.must_cover)
+
+
+def _eval_chunk(payload: tuple) -> list[tuple[float, float, float]]:
+    cfg, board, actions, noises, reward_cfg, opp_penalty = payload[:6]
+    net_payload, gamma = (payload[6], payload[7]) if len(payload) > 6 else (None, 0.0)
+    net = _worker_net(net_payload, cfg)
+    coin_sigma = float(getattr(cfg, "coin_noise", 0.0))
+    jitter_rng = np.random.default_rng(1337) if coin_sigma > 0.0 else None
+    jittered_boards = None
+    if jitter_rng is not None:
+        jittered_boards = [
+            board if (nb == 0.0 and na == 0.0 and npw == 0.0) else _jitter_board(board, coin_sigma, jitter_rng)
+            for nb, na, npw in noises
+        ]
+    out: list[tuple[float, float, float]] = []
+    for act in actions:
+        b, a, p = decode_action(act, cfg)
+        scores, pockets, fouls, nexts = [], [], [], []
+        for r_idx, (nb, na, npw) in enumerate(noises):
+            bd_use = jittered_boards[r_idx] if jittered_boards is not None else board
+            s, k, f, after, cont = simulate_full(
+                cfg,
+                bd_use,
+                float(np.clip(b + nb, 0.0, 1.0)),
+                a + na,
+                float(np.clip(p + npw, 0.1, 1.0)),
+                reward_cfg,
+                opp_penalty,
+            )
+            scores.append(s - 0.5 * max(0.0, p - 0.65) ** 2)
+            pockets.append(k)
+            fouls.append(1.0 if f else 0.0)
+            # Only reward continuation when an own coin was pocketed (prevents chasing uncovered-queen fouls)
+            if net is not None and cont and k > 0:
+                nexts.append((len(scores) - 1, (after.own, after.opp, after.queen, after.must_cover)))
+        if nexts:  # value of the position we leave for our own next shot
+            vals = net.values([bd for _, bd in nexts])
+            for (k_idx, _), v in zip(nexts, vals):
+                scores[k_idx] += gamma * float(np.clip(v, -10.0, 20.0))
+        out.append((float(np.mean(scores)), float(np.mean(pockets)), float(np.mean(fouls))))
+    return out
+
+
+def snap_striker(cfg: BoardConfig, board: Board, act: np.ndarray, margin: float = 0.006) -> np.ndarray:
+    """Move the striker spot off any coin it would overlap (plus a safety margin).
+
+    The sim silently slides an overlapping striker to the nearest free spot, but the real game
+    refuses or relocates it, so the executed shot would differ from the simulated one.
+    """
+    coins = list(board.own) + list(board.opp) + ([board.queen] if board.queen is not None else [])
+    need = cfg.striker_radius + cfg.coin_radius + margin
+    y = cfg.baseline_y
+    x0 = cfg.baseline_x_from_pos(float(decode_action(act, cfg)[0]))
+    free = lambda x: all((cx - x) ** 2 + (cy - y) ** 2 >= need * need for cx, cy in coins)  # noqa: E731
+    if free(x0):
+        return act
+    for k in range(1, 120):
+        for x in (x0 - 0.003 * k, x0 + 0.003 * k):
+            if cfg.baseline_x_min <= x <= cfg.baseline_x_max and free(x):
+                out = np.array(act, dtype=np.float32)
+                out[0] = float(np.clip(2.0 * cfg.pos_from_baseline_x(x) - 1.0, -0.999, 0.999))
+                return out
+    return act
+
+
+def classify_shot(cfg: BoardConfig, board: Board, act: np.ndarray) -> str:
+    """Describe what the noiseless sim says a shot does (for logging / curiosity)."""
+    w, own_idx, _, q_idx = _build_world(cfg, board)
+    res = w.shoot(*decode_action(act, cfg))
+    targets = set(own_idx) | ({q_idx} if q_idx is not None else set())
+    potted = [i for i in res.pocketed_indices if i in targets]
+    if res.striker_pocketed:
+        return "foul"
+    if not potted:
+        return "no pot"
+    parts = []
+    if res.striker_cushions > 0:
+        parts.append(f"bank x{res.striker_cushions}")
+    if res.first_contact_coin is not None and res.first_contact_coin not in potted:
+        parts.append("combo")
+    elif len(potted) > 1:
+        parts.append(f"multi x{len(potted)}")
+    return " + ".join(parts) if parts else "direct"
+
+
+def _target_priors(cfg: BoardConfig, board: Board, max_targets: int) -> list[np.ndarray]:
+    """Geometric prior aimed at each individual target coin (best cut/bank per coin)."""
+    if board.must_cover or board.queen is None:
+        targets = list(board.own)
+        queen_ok = False
+    elif len(board.own) <= 1:
+        targets, queen_ok = [], True
+    else:
+        targets, queen_ok = list(board.own), True
+    pockets = cfg.pocket_centers
+    targets.sort(key=lambda p: nearest_pocket_dist(p, pockets))
+    anchors: list[np.ndarray] = []
+    if queen_ok and board.queen is not None:
+        obs = encode_board_state(cfg, striker_pos=None, queen_pos=board.queen, puck_positions=[], must_cover_queen=False)
+        anchors.append(compute_prior_and_features(obs, cfg, blocker_pucks=list(board.own) + list(board.opp))[0])
+    for t in targets[:max_targets]:
+        others = [p for p in board.own if p is not t] + list(board.opp)
+        if board.queen is not None:
+            others.append(board.queen)
+        obs = encode_board_state(cfg, striker_pos=None, queen_pos=None, puck_positions=[t], must_cover_queen=False)
+        anchors.append(compute_prior_and_features(obs, cfg, blocker_pucks=others)[0])
+    return anchors
+
+
+class ShotPlanner:
+    """Pick the best shot by Monte-Carlo simulation of candidate actions."""
+
+    def __init__(
+        self,
+        cfg: BoardConfig,
+        n_candidates: int = 128,
+        n_rollouts: int = 16,
+        workers: int = 4,
+        max_targets: int = 8,
+        opp_penalty: float = 6.0,
+        reward_cfg: RewardConfig | None = None,
+        seed: int | None = None,
+        n_wide: int = 600,
+        refine_rounds: int = 2,
+        n_elite: int = 12,
+        refine_per_elite: int = 16,
+        n_final: int = 24,
+        allow_backward: bool = False,
+        net=None,
+        gamma: float = 0.9,
+        net_samples_per_comp: int = 3,
+        lookahead_k: int = 0,
+        lookahead_samples: int = 120,
+        opp_denial_weight: float = 1.0,
+        strategy: str = "v2",
+        strategy_pot_pool: int = 8,
+        strategy_safety_pool: int = 6,
+        strategy_safety_screen: int = 72,
+        strategy_rollouts: int = 10,
+    ) -> None:
+        # strategy "v2": every candidate (best pot shots + best safety shots) is judged over
+        # noisy executions: points now + (turn continues ? my next-turn value : -opponent's
+        # turn value), with board values from ShotNet's value head. "v1" = old lookahead.
+        self.strategy = str(strategy)
+        self.strategy_pot_pool = int(strategy_pot_pool)
+        self.strategy_safety_pool = int(strategy_safety_pool)
+        self.strategy_safety_screen = int(strategy_safety_screen)
+        self.strategy_rollouts = int(strategy_rollouts)
+        self.cfg = cfg
+        self.net = net  # NumpyShotNet or None
+        self.gamma = float(gamma)
+        self.net_samples_per_comp = int(net_samples_per_comp)
+        self._net_payload = (str(id(net)) + str(np.random.random()), net.w) if net is not None else None
+        self.n_wide = int(n_wide)
+        self.refine_rounds = int(refine_rounds)
+        self.n_elite = int(n_elite)
+        self.refine_per_elite = int(refine_per_elite)
+        self.n_final = int(n_final)
+        self.allow_backward = bool(allow_backward)
+        self.n_candidates = int(n_candidates)
+        self.n_rollouts = max(1, int(n_rollouts))
+        self.max_targets = int(max_targets)
+        self.opp_penalty = float(opp_penalty)
+        self.lookahead_k = max(0, int(lookahead_k))          # 0 = lookahead off
+        self.lookahead_samples = max(1, int(lookahead_samples))
+        self.opp_denial_weight = float(opp_denial_weight)
+        self.reward_cfg = reward_cfg or RewardConfig()
+        self.rng = np.random.default_rng(seed)
+        self.workers = max(1, int(workers))
+        self._pool: ProcessPoolExecutor | None = ProcessPoolExecutor(self.workers) if self.workers > 1 else None
+
+    def set_models(self, cfg: BoardConfig, net) -> None:
+        """Hot-swap physics and ShotNet (used when the background learner publishes new models)."""
+        self.cfg = cfg
+        self.net = net
+        self._net_payload = (f"net-{time.time()}", net.w) if net is not None else None
+
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+
+    @staticmethod
+    def _is_packed_rack(board: Board) -> bool:
+        pts = list(board.own) + list(board.opp) + ([board.queen] if board.queen is not None else [])
+        if len(pts) < 12:
+            return False
+        return sum(1 for x, y in pts if (x - 0.5) ** 2 + (y - 0.5) ** 2 < 0.17 * 0.17) >= 10
+
+    def _candidates(self, base_act: np.ndarray, board: Board) -> tuple[list[np.ndarray], list[str]]:
+        acts: list[np.ndarray] = [np.asarray(base_act, dtype=np.float32)]
+        srcs: list[str] = ["prior"]
+
+        if self._is_packed_rack(board):
+            # Seed high-power break shots across the center rack so opening breaks try to pot
+            for b_pos in (0.20, 0.35, 0.42, 0.50, 0.58, 0.65, 0.80):
+                sx = self.cfg.baseline_x_from_pos(b_pos)
+                for tx in (0.42, 0.46, 0.50, 0.54, 0.58):
+                    ang = math.atan2(0.50 - self.cfg.baseline_y, tx - sx)
+                    for pwr in (0.90, 0.98):
+                        acts.append(encode_action(b_pos, ang, pwr))
+                        srcs.append("break")
+
+        anchors = _target_priors(self.cfg, board, self.max_targets)
+        n_left = max(0, self.n_candidates - len(acts) - len(anchors))
+        n_prior = n_left // 2 if anchors else n_left
+        n_per_anchor = (n_left - n_prior) // max(1, len(anchors)) if anchors else 0
+
+        for _ in range(n_prior):
+            d = np.clip(self.rng.normal(0.0, 0.30, size=3), -0.999, 0.999).astype(np.float32)
+            acts.append(combine_with_residual(base_act, d))
+            srcs.append("prior+noise")
+        for k, anc in enumerate(anchors):
+            acts.append(anc.astype(np.float32))
+            srcs.append(f"target#{k}")
+            for _ in range(n_per_anchor):
+                d = np.clip(self.rng.normal(0.0, 0.30, size=3), -0.999, 0.999).astype(np.float32)
+                acts.append(combine_with_residual(anc, d))
+                srcs.append(f"target#{k}+noise")
+        if self.net is not None:
+            for a, src in self.net.propose(board.own, board.opp, board.queen, board.must_cover,
+                                           self.net_samples_per_comp, self.rng):
+                acts.append(a)
+                srcs.append(src)
+        return acts, srcs
+
+    def _evaluate(
+        self, board: Board, acts: list[np.ndarray], noises: list[tuple], use_value: bool = False
+    ) -> list[tuple[float, float, float]]:
+        if not acts:
+            return []
+        extra = (self._net_payload, self.gamma) if (use_value and self._net_payload is not None) else ()
+        if self._pool is None:
+            return _eval_chunk((self.cfg, board, acts, noises, self.reward_cfg, self.opp_penalty, *extra))
+        n_w = min(self.workers, len(acts))
+        chunks = [acts[i::n_w] for i in range(n_w)]
+        futs = [
+            self._pool.submit(_eval_chunk, (self.cfg, board, ch, noises, self.reward_cfg, self.opp_penalty, *extra))
+            for ch in chunks
+        ]
+        results: list[tuple[float, float, float]] = [None] * len(acts)  # type: ignore[list-item]
+        for i, f in enumerate(futs):
+            for j, r in enumerate(f.result()):
+                results[i + j * n_w] = r
+        return results
+
+    def _afters(self, board: Board, items: list[tuple]) -> list[tuple]:
+        if not items:
+            return []
+        if self._pool is None:
+            return _after_chunk((self.cfg, board, items, self.reward_cfg, self.opp_penalty))
+        n_w = min(self.workers, len(items))
+        chunks = [items[i::n_w] for i in range(n_w)]
+        futs = [self._pool.submit(_after_chunk, (self.cfg, board, ch, self.reward_cfg, self.opp_penalty))
+                for ch in chunks]
+        res: list = [None] * len(items)
+        for i, f in enumerate(futs):
+            for j, r in enumerate(f.result()):
+                res[i + j * n_w] = r
+        return res
+
+    def _board_values(self, boards: list[Board]) -> list[float]:
+        """Expected points for the side to shoot on each board (its whole turn)."""
+        if not boards:
+            return []
+        if self.net is not None:
+            v = self.net.values([(b.own, b.opp, b.queen, b.must_cover) for b in boards])
+            return [float(np.clip(x, -10.0, 20.0)) for x in v]
+        return [self._quick_value(b) for b in boards]
+
+    def _outcome_values(self, outcomes: list[tuple]) -> list[float]:
+        """Per simulated outcome: points + (continue ? gamma * my value : -w * opponent's value)."""
+        my_b, my_i, op_b, op_i = [], [], [], []
+        for i, (s, k, f, cont, a) in enumerate(outcomes):
+            after = Board(*a)
+            if not after.own and after.queen is None:
+                continue  # board cleared: game over
+            if cont:
+                my_b.append(after)
+                my_i.append(i)
+            else:
+                op_b.append(rotate_board(end_turn(self.cfg, after, bool(f))))
+                op_i.append(i)
+        tot = [float(o[0]) for o in outcomes]
+        for i, v in zip(my_i, self._board_values(my_b)):
+            tot[i] += self.gamma * v
+        for i, v in zip(op_i, self._board_values(op_b)):
+            tot[i] -= self.opp_denial_weight * v
+        return tot
+
+    def _strategy_v2(self, board: Board, acts: list[np.ndarray], screen: list[float],
+                     top: list[int], scores: np.ndarray) -> tuple[int, dict]:
+        """Pick the shot with the best expected (points now + value of what it leaves)."""
+        # opening rack: always a real break (hard shot into the rack); strategy picks WHICH break
+        is_break = self._is_packed_rack(board)
+        hard = (lambda i: float(decode_action(acts[i], self.cfg)[2]) >= 0.8) if is_break else (lambda i: True)  # noqa: E731
+        pot_pool = [top[int(i)] for i in np.argsort(scores)[::-1] if hard(top[int(i)])][: self.strategy_pot_pool]
+        if not pot_pool:
+            pot_pool = [top[int(np.argmax(scores))]]
+        pool = list(pot_pool)
+        # safety candidates: shots that don't foul in the noiseless sim, judged by what they leave
+        sc = np.asarray(screen)
+        ok = [int(i) for i in np.argsort(sc)[::-1] if sc[i] > self.reward_cfg.striker_foul / 2 and int(i) not in pool and hard(int(i))]
+        if len(ok) > self.strategy_safety_screen:
+            head = ok[: self.strategy_safety_screen // 2]
+            rest = ok[self.strategy_safety_screen // 2:]
+            pick = self.rng.choice(len(rest), self.strategy_safety_screen - len(head), replace=False)
+            ok = head + [rest[int(j)] for j in pick]
+        det = (0.0, 0.0, 0.0)
+        if ok:
+            sv = self._outcome_values(self._afters(board, [(acts[i], det) for i in ok]))
+            for j in np.argsort(sv)[::-1][: self.strategy_safety_pool]:
+                pool.append(ok[int(j)])
+        pool = list(dict.fromkeys(pool))
+        # judge the pool over noisy executions (first rollout noiseless)
+        R = max(1, self.strategy_rollouts)
+        noises = [det] + [tuple(float(self.rng.normal(0.0, s)) for s in self.cfg.exec_noise) for _ in range(R - 1)]
+        outs = self._afters(board, [(acts[i], n) for i in pool for n in noises])
+        vals = self._outcome_values(outs)
+        best, best_v, info = pool[0], -1e9, {}
+        for k, i in enumerate(pool):
+            o = outs[k * R:(k + 1) * R]
+            v = float(np.mean(vals[k * R:(k + 1) * R]))
+            if v > best_v:
+                best, best_v = i, v
+                info = {"value": v, "points": float(np.mean([x[0] for x in o])),
+                        "pots": float(np.mean([x[1] for x in o])), "fouls": float(np.mean([x[2] for x in o])),
+                        "keeps_turn": float(np.mean([x[3] for x in o])), "safety": i not in pot_pool}
+        return best, info
+
+    def _quick_value(self, board: Board) -> float:
+        """Lookahead board value: quick noiseless search from `board`'s shooter side.
+
+        Returns the best expected score this side can get on its next shot
+        (prior shot + perturbations + wide samples, one noiseless sim each).
+        """
+        if not board.own and board.queen is None:
+            return 0.0                                   # board is cleared: no shot left
+        k = self.lookahead_samples
+        obs = encode_board_state(self.cfg, None, board.queen, board.own, board.must_cover)
+        base_act, _ = compute_prior_and_features(obs, self.cfg, blocker_pucks=list(board.opp) or None)
+        acts = [np.asarray(base_act, dtype=np.float32)]
+        n_wide = k // 2
+        n_prior = max(0, k - 1 - n_wide)
+        for _ in range(n_prior):
+            d = np.clip(self.rng.normal(0.0, 0.30, size=3), -0.999, 0.999).astype(np.float32)
+            acts.append(combine_with_residual(base_act, d))
+        if n_wide > 0:
+            acts += self._wide_samples(n_wide)
+        acts = [snap_striker(self.cfg, board, a) for a in acts]
+        res = self._evaluate(board, acts, [(0.0, 0.0, 0.0)])
+        return float(max(r[0] for r in res))
+
+    def _wide_samples(self, n: int) -> list[np.ndarray]:
+        """Low-discrepancy samples over the whole action space (normalized [-1, 1]^3)."""
+        from scipy.stats import qmc
+
+        u = qmc.Halton(d=3, scramble=True, seed=self.rng).random(n)
+        pos = 2.0 * u[:, 0] - 1.0
+        if self.allow_backward:
+            ang = 2.0 * u[:, 1] - 1.0
+        else:  # forward half-plane, 2..178 deg
+            ang = (2.0 + 176.0 * u[:, 1]) / 180.0
+        pwr = 2.0 * u[:, 2] - 1.0
+        return [np.array([a, b, c], dtype=np.float32) for a, b, c in zip(pos, ang, pwr)]
+
+    def _perturb(self, act: np.ndarray, sigma: tuple[float, float, float]) -> np.ndarray:
+        out = act + self.rng.normal(0.0, 1.0, size=3) * np.asarray(sigma)
+        out[0] = np.clip(out[0], -0.999, 0.999)
+        out[1] = ((out[1] + 1.0) % 2.0) - 1.0
+        out[2] = np.clip(out[2], -0.999, 0.999)
+        return out.astype(np.float32)
+
+    def plan(self, board: Board) -> PlanResult:
+        t0 = time.monotonic()
+        obs = encode_board_state(self.cfg, None, board.queen, board.own, board.must_cover)
+        base_act, _ = compute_prior_and_features(obs, self.cfg, blocker_pucks=list(board.opp) or None)
+        acts, srcs = self._candidates(base_act, board)
+        if self.n_wide > 0:
+            wide = self._wide_samples(self.n_wide)
+            acts += wide
+            srcs += ["wide"] * len(wide)
+        # simulate exactly the striker spot the real game will use
+        acts = [snap_striker(self.cfg, board, a) for a in acts]
+
+        # 1. screen everything with one noiseless sim
+        det = [(0.0, 0.0, 0.0)]
+        screen = [r[0] for r in self._evaluate(board, acts, det)]
+
+        # 2. refine around the best screened shots with shrinking noise
+        sigmas = [(0.05, 0.020, 0.06), (0.02, 0.007, 0.025), (0.008, 0.003, 0.01)][: self.refine_rounds]
+        for sig in sigmas:
+            elites = list(np.argsort(screen)[::-1][: self.n_elite])
+            new, new_src = [], []
+            for e in elites:
+                base_src = srcs[e].split("+")[0]
+                for _ in range(self.refine_per_elite):
+                    new.append(snap_striker(self.cfg, board, self._perturb(acts[e], sig)))
+                    new_src.append(base_src + "+refine")
+            acts += new
+            srcs += new_src
+            screen += [r[0] for r in self._evaluate(board, new, det)]
+
+        # 3. robust re-test of the top shots (plus the plain prior shot, for comparison) with execution noise
+        top = [0] + [int(i) for i in np.argsort(screen)[::-1][: self.n_final] if int(i) != 0]
+        noises = det + [
+            tuple(float(self.rng.normal(0.0, s)) for s in self.cfg.exec_noise) for _ in range(self.n_rollouts - 1)
+        ]
+        robust = self._evaluate(board, [acts[i] for i in top], noises, use_value=True)
+        scores = np.array([r[0] for r in robust])
+        scores[0] += 1e-3  # tie -> prefer the simple geometric shot
+        b = int(np.argmax(scores))
+        my_next, opp_next, keeps_turn = 0.0, 0.0, False
+
+        # 4. strategy lookahead: value the board each top shot leaves behind.
+        #    If the turn continues, the value is my best next shot. If the turn passes,
+        #    it is the opponent's best shot (subtracted: a shot that leaves the opponent
+        #    nothing is worth more). Unlikely pots count the opponent term more.
+        if self.lookahead_k > 0 and self.strategy == "v2":
+            i_best, info = self._strategy_v2(board, acts, screen, top, scores)
+            best_act = np.asarray(acts[i_best], dtype=np.float32)
+            order = np.argsort(scores)[::-1][:6]
+            alternatives = [(np.asarray(acts[top[i]], dtype=np.float32), float(robust[i][0])) for i in order]
+            return PlanResult(
+                action=best_act, expected_score=info["points"], expected_pocketed=info["pots"],
+                foul_prob=info["fouls"], prior_score=float(robust[0][0]),
+                source=srcs[i_best] + ("+safety" if info["safety"] else ""), n_candidates=len(acts),
+                seconds=time.monotonic() - t0, shot_type=classify_shot(self.cfg, board, best_act),
+                alternatives=alternatives, my_next_value=info["value"], opp_next_value=0.0,
+                keeps_turn=info["keeps_turn"] >= 0.5,
+            )
+        if self.lookahead_k > 0:
+            packed_break = self._is_packed_rack(board)
+            totals: dict[int, float] = {}
+            details: dict[int, tuple[float, float, bool]] = {}
+            for idx in [int(i) for i in np.argsort(scores)[::-1][: self.lookahead_k]]:
+                b_pos, ang, pwr = decode_action(acts[top[idx]], self.cfg)
+                _, _, foul, after, cont = simulate_full(
+                    self.cfg, board, float(b_pos), float(ang), float(pwr), self.reward_cfg, self.opp_penalty
+                )
+                cleared = not after.own and after.queen is None
+                v_my, v_opp, denial = 0.0, 0.0, 0.0
+                if cont:
+                    v_my = self._quick_value(after)
+                elif not cleared and not packed_break:    # on a break rack, never prefer "no pot" over opening the rack
+                    exp_pots = max(0.0, float(robust[idx][1]))
+                    w = self.opp_denial_weight * (1.0 + (1.0 - min(1.0, exp_pots / 0.5)))
+                    v_opp = self._quick_value(rotate_board(after))
+                    denial = w * v_opp
+                totals[idx] = float(scores[idx]) + v_my - denial
+                details[idx] = (v_my, v_opp, bool(cont))
+            b = max(totals, key=lambda i: totals[i])
+            my_next, opp_next, keeps_turn = details[b]
+        order = np.argsort(scores)[::-1][:6]
+        alternatives = [(np.asarray(acts[top[i]], dtype=np.float32), float(robust[i][0])) for i in order]
+        best_act = np.asarray(acts[top[b]], dtype=np.float32)
+        return PlanResult(
+            action=best_act,
+            expected_score=float(robust[b][0]),
+            expected_pocketed=float(robust[b][1]),
+            foul_prob=float(robust[b][2]),
+            prior_score=float(robust[0][0]),
+            source=srcs[top[b]],
+            n_candidates=len(acts),
+            seconds=time.monotonic() - t0,
+            shot_type=classify_shot(self.cfg, board, best_act),
+            alternatives=alternatives,
+            my_next_value=float(my_next),
+            opp_next_value=float(opp_next),
+            keeps_turn=bool(keeps_turn),
+        )
+
+
+def predict_post_board(
+    cfg: BoardConfig,
+    pucks: Sequence[Point],
+    queen: Point | None,
+    striker_x: float | None,
+    baseline_pos: float,
+    angle_rad: float,
+    power: float,
+) -> tuple[list[Point], Point | None, bool]:
+    """Deterministic sim of one shot on an all-coins board. Returns (post_pucks, post_queen, striker_foul).
+
+    If `striker_x` (canonical) is given, the striker is placed there instead of at `baseline_pos`.
+    """
+    board = Board(own=list(pucks), opp=[], queen=queen, must_cover=False)
+    w, own_idx, _, q_idx = _build_world(cfg, board)
+    b = cfg.pos_from_baseline_x(striker_x) if striker_x is not None else baseline_pos
+    res = w.shoot(b, angle_rad, power)
+    post = [(float(w.pos[i, 0]), float(w.pos[i, 1])) for i in own_idx if w.active[i]]
+    post_q = (float(w.pos[q_idx, 0]), float(w.pos[q_idx, 1])) if (q_idx is not None and w.active[q_idx]) else None
+    return post, post_q, bool(res.striker_pocketed)
+
+
+def board_distance(a: Sequence[Point], b: Sequence[Point], cap: float = 0.12) -> float:
+    """Optimal-assignment position error between two coin sets; unmatched coins cost `cap`."""
+    if not a and not b:
+        return 0.0
+    if not a or not b:
+        return cap * max(len(a), len(b))
+    from scipy.optimize import linear_sum_assignment
+
+    A = np.asarray(a, dtype=np.float64)
+    B = np.asarray(b, dtype=np.float64)
+    D = np.minimum(np.linalg.norm(A[:, None, :] - B[None, :, :], axis=-1), cap)
+    r, c = linear_sum_assignment(D)
+    return float(D[r, c].sum() + cap * abs(len(a) - len(b)))

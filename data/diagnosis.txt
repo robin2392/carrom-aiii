@@ -1,0 +1,98 @@
+==============================================================================
+1. DATA HEALTH   (429 shots recorded)
+==============================================================================
+  usable for physics : 296 ( 69.0%)
+  skipped foul          : 72
+  skipped obscured      : 0  <- board hidden (popup/animation) at capture
+  skipped unsettled     : 0
+  skipped coin_returned : 31  <- more coins AFTER than before = vision miscount or penalty return
+  skipped no_motion     : 30  <- nothing moved: swipe may not have fired
+  count jumps >=3 coins in one shot: 22  (very unlikely in real play -> vision errors)
+
+==============================================================================
+2. VISION NOISE FLOOR  (coins not touched by the shot, pre vs post)
+==============================================================================
+  2005 still coins: median jitter 0.0001, p90 0.0004 board units  (= 0% / 2% of a coin radius)
+  -> a coin position is known to about this precision; sim error can't go below this.
+
+==============================================================================
+3. PLAN vs REALITY  (what the planner expected vs what happened)
+==============================================================================
+  by shot type:
+  type             n    expected pots  real pots  pot rate  fouls 
+  direct           246  0.83           0.40        38.2%     17.9%
+  combo            61   0.81           0.46        36.1%     11.5%
+  no pot           23   0.00           0.17        17.4%     13.0%
+  bank x1          18   0.72           0.33        33.3%     11.1%
+  multi x2         3    1.71           0.67        66.7%      0.0%
+  bank x1 + combo  2    1.00           1.00       100.0%      0.0%
+
+  by candidate source:
+  type           n    expected pots  real pots  pot rate  fouls 
+  prior          181  0.68           0.38        33.7%     18.2%
+  target+refine  54   0.86           0.39        35.2%     18.5%
+  wide+refine    42   0.92           0.48        47.6%     14.3%
+  prior+refine   41   0.85           0.44        41.5%      9.8%
+  wide           13   0.93           0.54        46.2%      7.7%
+  net+refine     12   0.88           0.33        33.3%     16.7%
+  target         10   0.90           0.30        30.0%      0.0%
+
+  confidence check (planner expected pots -> real):
+  expected  n    real pots  pot rate
+  0-0.3     63   0.08         7.9%  
+  0.3-0.7   22   0.23        22.7%  
+  0.7-0.95  45   0.49        42.2%  
+  0.95-1.5  219  0.49        45.2%  
+  1.5-9     4    0.50        50.0%  
+
+  ShotNet's own idea was chosen in 12/353 shots (3.4%)
+
+==============================================================================
+4. SIM REPLAY with current physics  (296 usable shots)
+==============================================================================
+  fitting aim/power offsets per shot (this takes a minute)...
+  shot type        n    pots agree  sim too optimistic  sim too pessimistic  board err
+  direct           170   71.8%       20.6%                7.6%               0.172    
+  combo            49    69.4%       18.4%               12.2%               0.371    
+  ?                47    61.7%       19.1%               19.1%               0.237    
+  no pot           15    66.7%        0.0%               33.3%               0.414    
+  bank x1          10    60.0%       40.0%                0.0%               0.116    
+  multi x2         3      0.0%      100.0%                0.0%               0.196    
+  bank x1 + combo  2    100.0%        0.0%                0.0%               0.077    
+  ALL: pots agree  68.6%, sim optimistic  20.3%, pessimistic  11.1%
+  (optimistic = sim said it pots, reality missed -> the planner trusts shots that fail)
+
+==============================================================================
+5. ERROR SPLIT  (which aim/power offset makes the sim match each real shot?)
+==============================================================================
+  board error  as aimed: 0.226   with best offset: 0.169   -> offsets explain 25% of the error
+  vision noise floor for a whole board: ~0.001
+  on 159 shots where the offset clearly matters:
+    aim offset   : mean +0.39 deg (bias), median |off| 1.50 deg, p80 |off| 3.00 deg
+    power offset : mean -0.008 (bias), median |off| 0.100, p80 |off| 0.200
+    planner assumes noise: aim 0.57 deg, power 0.025 (1 sigma)
+    offsets at the search edge (>=3 deg or >=0.2 power): 42%  (high = not an aim problem)
+  residual error AFTER best offset: mean 0.169, p80 0.298  -> what aim can't explain = physics model / vision
+  worst-explained shots (check these in data/recordings):
+    20261214-175950-842  type=combo    err 0.875->0.823  coins 13->13
+    20261214-194535-847  type=combo    err 0.887->0.815  coins 13->13
+    20261214-191717-690  type=direct   err 0.791->0.746  coins 16->16
+    20261214-194435-368  type=combo    err 0.925->0.743  coins 17->17
+    20261214-191725-274  type=direct   err 0.721->0.690  coins 16->16
+
+==============================================================================
+6. STRIKER CLIPS  (436 recorded)
+==============================================================================
+  ok 247, with a measured striker launch 141 (32.3%)
+    failed: striker_not_on_baseline      59
+    failed: striker_never_moved          55
+    failed: unknown                      50
+    failed: striker_not_detected         25
+  clip fps: median 31, p10 20, p90 39  (striker crosses the board in ~0.3-0.5 s -> low fps = few points = noisy speed)
+  launch angle vs commanded: bias -0.33 deg, spread (1 sigma) 1.02 deg  [planner assumes 0.57]
+    (includes measurement noise, so the true hand-shake is <= this)
+  speed vs power: correlation 0.50 (n=141)  (should be ~0.95+)
+  power    n   median speed  spread (IQR)
+  0.4-0.6  17  1.15          0.55        
+  0.6-0.8  74  1.52          0.49        
+  0.8-1.0  50  1.84          0.49        

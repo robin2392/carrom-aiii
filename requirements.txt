@@ -1,0 +1,27 @@
+# Carrom AI Agent - Verified Local Dependencies (Python 3.12 / Windows 11)
+#
+# Use CPU wheels for PyTorch/TorchVision by default (no NVIDIA CUDA GPU required).
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+# --- Core phone mode (vision, physics, planner, calibration, ADB/scrcpy capture) ---
+numpy==2.2.6
+scipy==1.15.3
+opencv-python==4.10.0.84
+onnxruntime==1.23.2
+
+# --- Local PyTorch models (ShotNet training, VisionV2 model definition, RLNet v2, unit tests) ---
+torch==2.5.1+cpu
+torchvision==0.20.1+cpu
+
+# --- Emulator / Frida memory mode (LDPlayer; requires matching frida-server 17.31.1 on device) ---
+frida==17.31.1
+
+# --- Optional dependencies (NOT installed by default; see SETUP_WINDOWS.md) ---
+# Vision ONNX export (carrom_rl/cloud_vision.py):
+#   onnx==1.23.2
+# Modal cloud training / video / learner (carrom_rl/cloud.py, cloud_vision.py, cloud_video.py):
+#   modal==1.3.0
+# Daytona cloud learning / A/B / RL (carrom_rl/cloud_daytona.py):
+#   daytona==2.12.0
+# Test runner (optional; tests/test_core.py also runs directly with python):
+#   pytest>=8.0.0,<10.0.0
