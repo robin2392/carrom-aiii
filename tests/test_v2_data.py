@@ -1,0 +1,473 @@
+"""Unit and validation tests for Vision v2 synthetic data, layouts, and HUD crop alignment.
+
+Run:  .venv\\Scripts\\python.exe tests/test_v2_data.py
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+
+import cv2
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from carrom_rl import synth, v2_data, v2_model, vision2
+from carrom_rl.config import AndroidLayout
+
+
+@contextmanager
+def _ephemeral_sprite_fixture():
+    """Temporary unit-test sprite fixture used ONLY because real APK assets are absent locally."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+
+        def save(name: str, rgba: np.ndarray) -> None:
+            cv2.imwrite(str(d / f"{name}-mcHD.png"), rgba)
+
+        # Shadow & shine (square BGRA sprites)
+        sz = 96
+        yy, xx = np.mgrid[0:sz, 0:sz].astype(np.float32)
+        rr = np.hypot(xx - sz / 2, yy - sz / 2)
+        shad = np.zeros((sz, sz, 4), np.uint8)
+        shad[:, :, 3] = np.clip((44 - rr) * 5, 0, 120).astype(np.uint8)
+        save("Puck_Shadow", shad)
+
+        shine = np.zeros((sz, sz, 4), np.uint8)
+        shine[:, :, :3] = 255
+        shine[:, :, 3] = np.clip((34 - rr) * 3, 0, 45).astype(np.uint8)
+        save("Puck_Shines", shine)
+
+        def make_coin(name: str, bgr_in: tuple[int, int, int], bgr_rim: tuple[int, int, int]) -> None:
+            sp = np.zeros((sz, sz, 4), np.uint8)
+            in_disk = rr <= 36
+            in_core = rr <= 24
+            sp[in_disk, :3] = bgr_rim
+            sp[in_core, :3] = bgr_in
+            sp[in_disk, 3] = 255
+            save(name, sp)
+
+        make_coin("Puck_White_Base", (235, 225, 200), (195, 185, 160))
+        make_coin("Puck_Black_Base", (40, 40, 45), (25, 25, 28))
+        make_coin("Puck_Blue_Base", (210, 90, 35), (150, 50, 15))
+        make_coin("Puck_Gold_Base", (35, 195, 240), (20, 130, 190))
+        make_coin("Puck_Green_Base", (50, 190, 60), (25, 120, 35))
+        make_coin("Puck_Base_Red", (45, 45, 225), (30, 30, 165))
+        make_coin("Puck_Queen_Base", (70, 50, 235), (40, 25, 175))
+        make_coin("Striker_1_Base", (245, 245, 245), (40, 170, 230))
+        make_coin("Striker_2_Base", (60, 220, 240), (20, 120, 190))
+
+        # Board tables (train + val)
+        for tname, col in (("Paris_Stage", (130, 175, 210)), ("London_Arena", (110, 160, 195)),
+                           ("Riyadh_Centre", (140, 185, 215)), ("Mumbai_Bazaar", (120, 165, 200))):
+            tab = np.full((512, 512, 4), (*col, 255), np.uint8)
+            cv2.rectangle(tab, (24, 24), (488, 488), (60, 85, 120, 255), 8)
+            save(f"Table_{tname}", tab)
+
+        old_dirs = synth.ASSET_DIRS
+        synth.ASSET_DIRS = (d,)
+        synth.load_sprite.cache_clear()
+        v2_data.asset_split.cache_clear()
+        try:
+            yield d
+        finally:
+            synth.ASSET_DIRS = old_dirs
+            synth.load_sprite.cache_clear()
+            v2_data.asset_split.cache_clear()
+
+
+def _verify_layout_geometry(lay: dict) -> None:
+    placed: list[tuple[float, float, float]] = []
+    for key in ("a", "b"):
+        for x, y in lay[key]:
+            assert abs(x) <= v2_data.CUSHION - synth.PUCK_R + 1e-6
+            assert abs(y) <= v2_data.CUSHION - synth.PUCK_R + 1e-6
+            for sx in (-1, 1):
+                for sy in (-1, 1):
+                    assert math.hypot(x - sx * v2_data.POCKET, y - sy * v2_data.POCKET) >= 2.6 - 1e-6
+            for qx, qy, qr in placed:
+                assert math.hypot(x - qx, y - qy) >= synth.PUCK_R + qr - 1e-6
+            placed.append((x, y, synth.PUCK_R))
+    if lay.get("q") is not None:
+        qx, qy = lay["q"]
+        assert abs(qx) <= v2_data.CUSHION - synth.PUCK_R + 1e-6
+        assert abs(qy) <= v2_data.CUSHION - synth.PUCK_R + 1e-6
+        for ox, oy, orad in placed:
+            assert math.hypot(qx - ox, qy - oy) >= synth.PUCK_R + orad - 1e-6
+        placed.append((qx, qy, synth.PUCK_R))
+    if lay.get("s") is not None:
+        sx0, sy0 = lay["s"]
+        assert abs(sx0) <= v2_data.CUSHION - synth.STRIKER_R + 1e-6
+        assert abs(sy0) <= v2_data.CUSHION - synth.STRIKER_R + 1e-6
+        for ox, oy, orad in placed:
+            assert math.hypot(sx0 - ox, sy0 - oy) >= synth.STRIKER_R + orad - 1e-6
+
+
+def test_hud_aspect_ratio_and_real_frames():
+    cal_path = ROOT / "configs" / "phone_calibration.json"
+    if not cal_path.exists():
+        return
+    cfg = json.loads(cal_path.read_text())["devices"]["ZA223GP8SK_1272x2772"]
+    lay = AndroidLayout.from_dict(cfg)
+
+    # Multi-aspect blank-frame fallbacks stay inside safe top HUD band
+    lay_emu = AndroidLayout(screen_w=900, screen_h=1600, board_left=25, board_top=358, board_width=850, board_height=850)
+    l_e, r_e = vision2.resolve_hud_positions(None, lay_emu, (450.0, 783.0, 11.48), mode="auto")
+    assert 200 <= l_e[1] <= 260 and abs(l_e[1] - r_e[1]) < 1.0
+
+    l_p, r_p = vision2.resolve_hud_positions(None, lay, (636.5, 1429.5, 16.3), mode="auto")
+    assert 415 <= l_p[1] <= 475
+
+    # Real 1272x2772 frames (clean, tooltip-occluded, emoji-occluded) align symmetrically on actual coin icons (~461 px)
+    frames = [
+        ROOT / "data" / "runs" / "20261218-044434" / "shot_0001_pre.png",
+        ROOT / "data" / "phone_frames" / "shots" / "20261218-001446.jpg",
+        ROOT / "data" / "phone_frames" / "shots" / "20261218-001554.jpg",
+        ROOT / "data" / "last_shot.png",
+    ]
+    for fp in frames:
+        if not fp.exists():
+            continue
+        im = cv2.imread(str(fp))
+        l_leg, _ = vision2.resolve_hud_positions(im, lay, mode="legacy")
+        l_auto, r_auto = vision2.resolve_hud_positions(im, lay, mode="auto")
+        assert abs(l_leg[1] - 417.5) < 1.0
+        assert 454.0 <= l_auto[1] <= 468.0 and 454.0 <= r_auto[1] <= 468.0, (fp.name, l_auto, r_auto)
+
+    # Check team certainty sharpness improvement on ONNX detector when model exists
+    if vision2.available() and (ROOT / "data" / "phone_frames" / "shots" / "20261218-001446.jpg").exists():
+        im = cv2.imread(str(ROOT / "data" / "phone_frames" / "shots" / "20261218-001446.jpg"))
+        d_leg = vision2.VisionV2Detector(hud_mode="legacy")
+        d_auto = vision2.VisionV2Detector(hud_mode="auto")
+        d_leg.detect_frame(im, lay)
+        d_auto.detect_frame(im, lay)
+        conf_leg = float(np.mean([abs(c["p_ours"] - 0.5) for c in d_leg.last_diag["coins"]]))
+        conf_auto = float(np.mean([abs(c["p_ours"] - 0.5) for c in d_auto.last_diag["coins"]]))
+        assert conf_auto > conf_leg + 0.10, (conf_leg, conf_auto)
+
+
+def test_rail_pinned_and_touching_layouts_vs_legacy():
+    rng_leg = np.random.default_rng(123)
+    rng_enh = np.random.default_rng(123)
+    rail_thresh = v2_data.CUSHION - synth.PUCK_R - 0.25  # within 0.25 game units of cushion
+    leg_rail = enh_rail = 0
+    leg_touch = enh_touch = 0
+    sides_hit = {"top": 0, "left": 0, "right": 0}
+    n_trials = 300
+    for _ in range(n_trials):
+        ll = v2_data.random_layout(rng_leg, config=v2_data.LEGACY_CONFIG)
+        le = v2_data.random_layout(rng_enh, config=v2_data.ENHANCED_CONFIG)
+        _verify_layout_geometry(ll)
+        _verify_layout_geometry(le)
+
+        for is_enh, lay in ((False, ll), (True, le)):
+            pts = lay["a"] + lay["b"] + ([lay["q"]] if lay["q"] else [])
+            r_cnt = sum(1 for x, y in pts if abs(x) >= rail_thresh or abs(y) >= rail_thresh)
+            t_cnt = 0
+            for i in range(len(pts)):
+                for j in range(i + 1, len(pts)):
+                    if math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]) <= 2 * synth.PUCK_R + 0.16:
+                        t_cnt += 1
+            if is_enh:
+                enh_rail += r_cnt
+                enh_touch += t_cnt
+                for x, y in pts:
+                    if y >= rail_thresh:
+                        sides_hit["top"] += 1
+                    if x <= -rail_thresh:
+                        sides_hit["left"] += 1
+                    if x >= rail_thresh:
+                        sides_hit["right"] += 1
+            else:
+                leg_rail += r_cnt
+                leg_touch += t_cnt
+
+    assert enh_rail > leg_rail * 2, (leg_rail, enh_rail)
+    assert enh_touch > leg_touch * 1.3, (leg_touch, enh_touch)
+    assert all(sides_hit[s] > 10 for s in ("top", "left", "right")), sides_hit
+
+
+def test_coin_glare_is_localized_and_bounded():
+    rng = np.random.default_rng(7)
+    img = np.full((256, 256, 3), 40.0, np.float32)
+    labels = [
+        {"cx": 80.0, "cy": 80.0, "r": 30.0, "cls": "coin", "team": 0},
+        {"cx": 180.0, "cy": 160.0, "r": 30.0, "cls": "coin", "team": 1},
+    ]
+    cfg = v2_data.SynthConfig(glare_prob=1.0, glare_piece_frac=(1.0, 1.0))
+    v2_data._apply_coin_glare(img, labels, rng, cfg)
+    yy, xx = np.mgrid[0:256, 0:256]
+    outside = (np.hypot(xx - 80.0, yy - 80.0) > 32.0) & (np.hypot(xx - 180.0, yy - 160.0) > 32.0)
+    assert np.allclose(img[outside], 40.0), "glare leaked outside coin masks"
+    inside_diff = np.abs(img[~outside] - 40.0).max()
+    assert inside_diff > 80.0, "glare failed to add specular highlight"
+    # Identity guard: not all pixels of each coin disk are whited out
+    for c in labels:
+        in_c = np.hypot(xx - c["cx"], yy - c["cy"]) <= 0.9 * c["r"]
+        unbright = (img[in_c].mean(axis=1) < 120.0).mean()
+        assert unbright > 0.30, unbright
+
+
+def test_pipeline_scales_hud_and_model_compatibility():
+    with _ephemeral_sprite_fixture():
+        # Verify LEGACY_CONFIG preserves [8.0, 15.0] scale range
+        rng_l = np.random.default_rng(42)
+        scales_leg = [v2_data.make_sample(rng_l, "train", config=v2_data.LEGACY_CONFIG)["meta"]["scale"] for _ in range(40)]
+        assert 8.0 <= min(scales_leg) and max(scales_leg) <= 15.0
+
+        # Verify ENHANCED_CONFIG generates valid [8.0, 18.0] samples, >15.5 phone scales, and VisionV2 tensor parity
+        enc = v2_data.gen_encoded(99, 60, "train", config=v2_data.ENHANCED_CONFIG)
+        assert len(enc) == 60
+        scales_enh = [s["meta"]["scale"] for s in enc]
+        assert min(scales_enh) >= 8.0 and max(scales_enh) <= 18.0
+        assert any(15.8 <= s <= 17.5 for s in scales_enh), scales_enh
+
+        # Round-trip decode -> VisionV2 target construction, forward pass, and loss computation
+        net = v2_model.VisionV2(pretrained=False).eval()
+        boards, icons_list = [], []
+        tg_list = []
+        for s in enc[:4]:
+            b = cv2.imdecode(np.frombuffer(s["board"], np.uint8), cv2.IMREAD_COLOR)
+            ic = cv2.imdecode(np.frombuffer(s["icons"], np.uint8), cv2.IMREAD_COLOR)
+            assert b.shape == (512, 512, 3) and ic.shape == (48, 96, 3)
+            tg = v2_model.build_targets(s["pieces"].tolist(), s["pockets"].tolist())
+            assert tg["heat"].shape == (4, 128, 128)
+            assert tg["off"].ndim == 2 and tg["off"].shape[1] == 2
+            assert len(tg["ind"]) == len(tg["team"]) == len(tg["team_m"]) == len(tg["off"])
+            assert np.isfinite(tg["heat"]).all() and np.isfinite(tg["off"]).all()
+            tg_list.append(tg)
+            boards.append(b.transpose(2, 0, 1).astype(np.float32))
+            icons_list.append(np.stack([ic[:, :48], ic[:, 48:]]).transpose(0, 3, 1, 2).astype(np.float32))
+        with torch.no_grad():
+            out = net(torch.from_numpy(np.stack(boards)), torch.from_numpy(np.stack(icons_list)))
+            hp, op, tp = out
+            assert hp.shape == (4, 4, 128, 128) and op.shape == (4, 2, 128, 128) and tp.shape == (4, 1, 128, 128)
+            batch_tg = {
+                "heat": torch.from_numpy(np.stack([t["heat"] for t in tg_list])),
+                "ind": [torch.from_numpy(t["ind"]) for t in tg_list],
+                "off": [torch.from_numpy(t["off"]) for t in tg_list],
+                "team": [torch.from_numpy(t["team"]) for t in tg_list],
+                "team_m": [torch.from_numpy(t["team_m"]) for t in tg_list],
+            }
+            loss, _ = v2_model.loss_fn(out, batch_tg)
+            assert torch.isfinite(loss) and float(loss) > 0.0
+
+
+def test_synth_hue_shift_val_and_warmth():
+    base = np.full((32, 32, 4), (100, 150, 200, 255), np.float32)
+    assert synth.hue_shift(base, 0.0, 1.0, 1.0, 0.0) is base
+    warmer = synth.hue_shift(base, 0.0, 1.0, 0.9, 0.12)
+    assert warmer[:, :, 2].mean() > warmer[:, :, 0].mean()
+    assert warmer[:, :, 3].mean() == 255.0
+
+
+def test_slider_false_positive_guard_wait_status_and_v2_fallback():
+    from types import SimpleNamespace
+    from carrom_rl import vision
+
+    # 1. HUD prize-coin false positive at top_slider_y (saturated yellow spike on dark background -> val_diff <= 0)
+    lay = AndroidLayout(
+        screen_w=1272, screen_h=2772,
+        board_left=22, board_top=816, board_width=1229, board_height=1227,
+        slider_x_min=285, slider_x_max=988, slider_y=2459, top_slider_y=328,
+    )
+    frame = np.full((2772, 1272, 3), (20, 20, 80), np.uint8)
+    # Paint bright yellow cluster inside top_slider_y strip WITHOUT brightening full background (val_diff <= 0)
+    frame[305:350, 610:670] = (40, 220, 240)
+    t_act, _, _, t_vd = vision.read_slider_state(frame, lay, player=1)
+    assert not t_act and t_vd <= 20.0, (t_act, t_vd)
+
+    # Active bottom slider track + bright knob still registers cleanly
+    frame[2435:2485, 285:988] = (75, 115, 155)
+    frame[2435:2485, 610:665] = (230, 230, 230)
+    b_act, b_kx, _, b_vd = vision.read_slider_state(frame, lay, player=0)
+    assert b_act and b_vd >= 70.0 and b_kx is not None, (b_act, b_kx, b_vd)
+
+    # Bright-green 250k tablecloth where background V > track V (vd <= 0) must still detect active bright knob
+    green_act = np.full((2772, 1272, 3), (105, 150, 20), np.uint8)
+    green_act[2435:2485, 285:988] = (50, 80, 130)
+    green_act[2435:2485, 610:665] = (240, 240, 240)
+    g_act, g_kx, _, g_vd = vision.read_slider_state(green_act, lay, player=0)
+    assert g_act and g_vd < 0 and g_kx is not None, (g_act, g_kx, g_vd)
+
+    # Dimmed/inactive knob on the same bright-green tablecloth must stay inactive
+    green_ina = green_act.copy()
+    green_ina[2435:2485, 610:665] = (140, 150, 160)
+    gi_act, _, _, _ = vision.read_slider_state(green_ina, lay, player=0)
+    assert not gi_act
+
+    # 2. wait_for_turn_ready populates diagnostic summary on timeout
+    frames = iter([frame, frame, frame, frame])
+    fake_det = SimpleNamespace(
+        detect_frame=lambda _f, _l: vision.DetectionResult(
+            pucks=[(0.5, 0.5)], queen=None, striker=(0.45, 0.84),
+            slider_active=False, slider_knob_x=None, slider_knob_y=None,
+            raw_boxes=[], obscured=False,
+        ),
+        last_diag={"n_mid": 0},
+    )
+    status = {}
+    out = vision.wait_for_turn_ready(
+        lambda: next(frames, frame), fake_det, lay, settle_gap_s=0.01, max_wait_s=0.04, status_out=status
+    )
+    assert out is None and "opponent turn" in status.get("summary", ""), status
+
+    # 3. VisionV2Detector falls back to active slider knob when striker is masked out on a real phone frame
+    real_shot = ROOT / "data" / "runs" / "20261218-044434" / "shot_0001_pre.png"
+    if vision2.available() and real_shot.exists():
+        img = cv2.imread(str(real_shot))
+        det = vision2.VisionV2Detector()
+        base_r = det.detect_frame(img, lay)
+        assert base_r.striker is not None
+        # Erase detected striker region with nearby wood color to force slider fallback
+        sx_px, sy_px = det.to_screen(*base_r.striker, lay)
+        masked = img.copy()
+        x0, y0 = int(sx_px) - 55, int(sy_px) - 55
+        masked[y0:y0 + 110, x0:x0 + 110] = masked[y0 - 20, x0 - 20]
+        det.geom = None
+        fb_r = det.detect_frame(masked, lay)
+        assert fb_r.striker_on_baseline and fb_r.slider_active
+        assert abs(fb_r.striker[0] - base_r.striker[0]) < 0.03
+        assert det.last_diag["striker"]["slider_fallback"] is True
+
+
+def test_v1_packed_break_selects_high_power():
+    from carrom_rl.config import load_board_config
+    from carrom_rl.planner import Board, ShotPlanner
+    from carrom_rl.state_encoder import decode_action
+
+    cfg = load_board_config("models/physics.json")
+    # 12-coin opening rack (matching Freestyle/6-coin break layout)
+    angles = np.linspace(0, 2 * math.pi, 12, endpoint=False)
+    pts = [(0.5 + 0.055 * math.cos(a), 0.5 + 0.055 * math.sin(a)) for a in angles]
+    board = Board(own=pts[:6], opp=pts[6:], queen=None, must_cover=False)
+    assert ShotPlanner._is_packed_rack(board) is True
+    pl = ShotPlanner(cfg, workers=1, seed=0, strategy="v1", lookahead_k=10, lookahead_samples=60)
+    try:
+        res = pl.plan(board)
+        b_pos, ang, pwr = decode_action(res.action, cfg)
+        assert pwr >= 0.80, (b_pos, math.degrees(ang), pwr, res.source, res.shot_type)
+    finally:
+        pl.close()
+
+
+def test_post_shot_top_despawn_guard_and_hud_emoji_cache():
+    from types import SimpleNamespace
+    from carrom_rl import vision
+
+    lay = AndroidLayout(
+        screen_w=1272, screen_h=2772,
+        board_left=22, board_top=816, board_width=1229, board_height=1227,
+        slider_x_min=285, slider_x_max=988, slider_y=2459, top_slider_y=328,
+    )
+    blank = np.zeros((2772, 1272, 3), np.uint8)
+
+    # 1. Brief top despawn (y=0.885 or y=0.85 followed within 0.05s by real bottom turn) must return bottom turn, not top!
+    seq = iter([
+        vision.DetectionResult(pucks=[(0.5, 0.5)], queen=None, striker=(0.196, 0.885), slider_active=False, slider_knob_x=None, slider_knob_y=None, raw_boxes=[]),
+        vision.DetectionResult(pucks=[(0.5, 0.5)], queen=None, striker=(0.562, 0.850), slider_active=False, slider_knob_x=None, slider_knob_y=None, raw_boxes=[]),
+        vision.DetectionResult(pucks=[(0.5, 0.5)], queen=None, striker=(0.500, 0.158), slider_active=True, slider_knob_x=635.0, slider_knob_y=2459.0, raw_boxes=[]),
+    ])
+    fake_det = SimpleNamespace(detect_frame=lambda _f, _l: next(seq), last_diag={})
+    res = vision.wait_for_turn_ready(
+        lambda: blank, fake_det, lay, settle_gap_s=0.01, max_wait_s=1.0, both_sides=True, confirm_top_s=0.15
+    )
+    assert res is not None and res[1].active_player == 0 and res[1].slider_active, res
+
+    # Real steady opponent turn on tight top baseline [0.815..0.865] across confirm_top_s returns active_player == 1
+    steady_top = vision.DetectionResult(
+        pucks=[(0.5, 0.5)], queen=None, striker=(0.50, 0.842), slider_active=False,
+        slider_knob_x=None, slider_knob_y=None, raw_boxes=[],
+    )
+    res_opp = vision.wait_for_turn_ready(
+        lambda: blank, SimpleNamespace(detect_frame=lambda _f, _l: steady_top, last_diag={}),
+        lay, settle_gap_s=0.01, max_wait_s=0.5, both_sides=True, confirm_top_s=0.04,
+    )
+    assert res_opp is not None and res_opp[1].active_player == 1
+
+    # 2. HUD chat-emoji occlusion cache preserves team split across real shot_0008_pre -> shot_0008_post and 001446 -> 001554
+    p8_pre = ROOT / "data" / "runs" / "20261218-230254" / "shot_0008_pre.png"
+    p8_post = ROOT / "data" / "runs" / "20261218-230254" / "shot_0008_post.png"
+    if vision2.available() and p8_pre.exists() and p8_post.exists():
+        det = vision2.VisionV2Detector()
+        r_pre = det.detect_frame(cv2.imread(str(p8_pre)), lay)
+        assert len(r_pre.p0_pucks or []) == 3 and len(r_pre.p1_pucks or []) == 4
+        r_post = det.detect_frame(cv2.imread(str(p8_post)), lay)
+        assert det.last_diag["hud_cached"] == [False, True], det.last_diag["hud_cached"]
+        # Previously flipped to p0=6, p1=0 (fake foul); with cached HUD1 should recover exact 2 vs 4
+        assert len(r_post.p0_pucks or []) == 2 and len(r_post.p1_pucks or []) == 4, (
+            len(r_post.p0_pucks or []), len(r_post.p1_pucks or [])
+        )
+
+    # 3. _vote_teams handles early/multi-frame turn-start glint without rounding 0.5 -> wrong team
+    if vision2.available():
+        d_vote = vision2.VisionV2Detector()
+        S = 16.3
+        for seq in (
+            (0.0, 1.0),
+            (0.0, 0.0, 0.0, 1.0, 1.0, 1.0),
+            (1.0, 1.0, 1.0, 0.0, 0.0),
+        ):
+            d_vote.tracks.clear()
+            for p_raw in seq:
+                coins = [{"sx": 500.0, "sy": 500.0, "p_ours": p_raw}]
+                d_vote._vote_teams(coins, S)
+            assert coins[0]["p_ours"] > 0.5, (seq, coins[0])
+
+    # 4. Scored pot with striker briefly paused near top baseline (Shot 19 pattern) recovers bottom turn cleanly
+    import play as play_mod
+    from carrom_rl.planner import Board
+
+    board = Board(own=[(0.07, 0.84), (0.60, 0.52)], opp=[(0.43, 0.20)], queen=None, must_cover=False)
+    pre_respawn = vision.DetectionResult(
+        pucks=[(0.60, 0.52), (0.43, 0.20)], queen=None, striker=(0.257, 0.860),
+        slider_active=False, slider_knob_x=None, slider_knob_y=None, raw_boxes=[],
+        p0_pucks=[(0.60, 0.52)], p1_pucks=[(0.43, 0.20)], has_distinct_sides=True,
+    )
+    respawned_bot = vision.DetectionResult(
+        pucks=[(0.60, 0.52), (0.43, 0.20)], queen=None, striker=(0.50, 0.16),
+        slider_active=True, slider_knob_x=635.0, slider_knob_y=2459.0, raw_boxes=[],
+        p0_pucks=[(0.60, 0.52)], p1_pucks=[(0.43, 0.20)], has_distinct_sides=True,
+    )
+    recheck_seq = iter([pre_respawn, respawned_bot, respawned_bot])
+    recheck_det = SimpleNamespace(detect_frame=lambda _f, _l: next(recheck_seq, respawned_bot), last_diag={})
+    _, _, out_det, cached, post_own, _, _, bg, ts, sc, fl = play_mod._resolve_post_shot_state(
+        lambda: blank, recheck_det, lay, (blank, pre_respawn), blank, pre_respawn,
+        player=0, board=board, both_sides=False, recheck_wait_s=0.3, confirm_top_s=0.2, settle_gap_s=0.01,
+    )
+    assert out_det.active_player == 0 and cached is not None
+    assert len(post_own) == 1 and sc and not ts and not fl and not bg
+
+    # Genuine foul staying on top baseline still flags foul=True and does not cache opponent turn
+    top_steady = SimpleNamespace(detect_frame=lambda _f, _l: pre_respawn, last_diag={})
+    _, _, out_foul, cached_foul, _, _, _, bg_f, ts_f, sc_f, fl_f = play_mod._resolve_post_shot_state(
+        lambda: blank, top_steady, lay, (blank, pre_respawn), blank, pre_respawn,
+        player=0, board=board, both_sides=False, recheck_wait_s=0.15, confirm_top_s=0.04, settle_gap_s=0.01,
+    )
+    assert out_foul.active_player == 1 and cached_foul is None and sc_f and ts_f and fl_f and not bg_f
+
+    # Match exit (lobby screen after winning pot) triggers board_gone=True, foul=False
+    lobby_det = vision.DetectionResult(
+        pucks=[], queen=None, striker=None, slider_active=False, slider_knob_x=None, slider_knob_y=None,
+        raw_boxes=[], obscured=True, p0_pucks=[], p1_pucks=[], has_distinct_sides=True,
+    )
+    win_det = SimpleNamespace(last_diag={"pockets": []}, detect_frame=lambda _f, _l: lobby_det)
+    _, _, _, cached_w, _, _, _, bg_w, ts_w, sc_w, fl_w = play_mod._resolve_post_shot_state(
+        lambda: blank, win_det, lay, (blank, pre_respawn), blank, pre_respawn,
+        player=0, board=board, both_sides=False, recheck_wait_s=0.03, confirm_top_s=0.2, settle_gap_s=0.01,
+    )
+    assert bg_w and not fl_w and not ts_w and sc_w and cached_w is None
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(list(globals().items())):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print(f"ok {name}")

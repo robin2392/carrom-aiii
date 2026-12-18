@@ -92,6 +92,7 @@ class PlanResult:
     my_next_value: float = 0.0    # best expected score on my next turn (turn continues)
     opp_next_value: float = 0.0   # opponent's best expected score after this shot (turn passes)
     keeps_turn: bool = False      # noiseless sim: does this shot keep the turn?
+    diagnostics: dict | None = None
 
 
 def _build_world(cfg: BoardConfig, board: Board) -> tuple[PhysicsWorld, list[int], list[int], int | None]:
@@ -637,11 +638,20 @@ class ShotPlanner:
         # 1. screen everything with one noiseless sim
         det = [(0.0, 0.0, 0.0)]
         screen = [r[0] for r in self._evaluate(board, acts, det)]
+        packed_break = self._is_packed_rack(board)
+
+        def _ranked_screen(limit: int, exclude: int | None = None) -> list[int]:
+            order = [int(i) for i in np.argsort(screen)[::-1] if i != exclude]
+            if packed_break:
+                hard = [i for i in order if float(decode_action(acts[i], self.cfg)[2]) >= 0.80]
+                if hard:
+                    order = hard
+            return order[:limit]
 
         # 2. refine around the best screened shots with shrinking noise
         sigmas = [(0.05, 0.020, 0.06), (0.02, 0.007, 0.025), (0.008, 0.003, 0.01)][: self.refine_rounds]
         for sig in sigmas:
-            elites = list(np.argsort(screen)[::-1][: self.n_elite])
+            elites = _ranked_screen(self.n_elite)
             new, new_src = [], []
             for e in elites:
                 base_src = srcs[e].split("+")[0]
@@ -653,20 +663,89 @@ class ShotPlanner:
             screen += [r[0] for r in self._evaluate(board, new, det)]
 
         # 3. robust re-test of the top shots (plus the plain prior shot, for comparison) with execution noise
-        top = [0] + [int(i) for i in np.argsort(screen)[::-1][: self.n_final] if int(i) != 0]
+        top = [0] + _ranked_screen(self.n_final, exclude=0)
         noises = det + [
             tuple(float(self.rng.normal(0.0, s)) for s in self.cfg.exec_noise) for _ in range(self.n_rollouts - 1)
         ]
         robust = self._evaluate(board, [acts[i] for i in top], noises, use_value=True)
         scores = np.array([r[0] for r in robust])
         scores[0] += 1e-3  # tie -> prefer the simple geometric shot
-        b = int(np.argmax(scores))
+        if packed_break:
+            hard_top = [idx for idx, act_idx in enumerate(top) if float(decode_action(acts[act_idx], self.cfg)[2]) >= 0.80]
+            elig = hard_top if hard_top else list(range(len(top)))
+        else:
+            elig = list(range(len(top)))
+        b = max(elig, key=lambda idx: float(scores[idx]))
         my_next, opp_next, keeps_turn = 0.0, 0.0, False
 
         # 4. strategy lookahead: value the board each top shot leaves behind.
         #    If the turn continues, the value is my best next shot. If the turn passes,
         #    it is the opponent's best shot (subtracted: a shot that leaves the opponent
         #    nothing is worth more). Unlikely pots count the opponent term more.
+        def _build_diag(
+            chosen_act_idx: int,
+            look_totals: dict[int, float] | None = None,
+            look_details: dict[int, tuple[float, float, bool]] | None = None,
+            v2_info: dict | None = None,
+        ) -> dict:
+            stage_counts: dict[str, int] = {}
+            for s_lbl in srcs:
+                stage_counts[s_lbl] = stage_counts.get(s_lbl, 0) + 1
+            order_all = list(np.argsort(scores)[::-1])
+            top_set = set(top)
+            ranked = []
+            for i in order_all:
+                idx_act = top[int(i)]
+                v_m, v_o, k_t = (look_details[int(i)] if (look_details and int(i) in look_details) else (0.0, 0.0, False))
+                l_tot = float(look_totals[int(i)]) if (look_totals and int(i) in look_totals) else None
+                ranked.append({
+                    "action": np.asarray(acts[idx_act], dtype=np.float32),
+                    "source": srcs[idx_act],
+                    "screen_score": float(screen[idx_act]),
+                    "expected_score": float(robust[int(i)][0]),
+                    "expected_pocketed": float(robust[int(i)][1]),
+                    "foul_prob": float(robust[int(i)][2]),
+                    "my_next_value": float(v_m),
+                    "opp_next_value": float(v_o),
+                    "keeps_turn": bool(k_t),
+                    "lookahead_total": l_tot,
+                    "selected": int(idx_act) == int(chosen_act_idx),
+                })
+            if v2_info is not None and not any(r["selected"] for r in ranked):
+                ranked.append({
+                    "action": np.asarray(acts[chosen_act_idx], dtype=np.float32),
+                    "source": srcs[chosen_act_idx] + ("+safety" if v2_info.get("safety") else ""),
+                    "screen_score": float(screen[chosen_act_idx]),
+                    "expected_score": float(v2_info["points"]),
+                    "expected_pocketed": float(v2_info["pots"]),
+                    "foul_prob": float(v2_info["fouls"]),
+                    "my_next_value": float(v2_info["value"]),
+                    "opp_next_value": 0.0,
+                    "keeps_turn": bool(v2_info["keeps_turn"] >= 0.5),
+                    "lookahead_total": float(v2_info["value"]),
+                    "selected": True,
+                })
+            screen_other = []
+            for idx_s in np.argsort(screen)[::-1]:
+                if int(idx_s) in top_set:
+                    continue
+                screen_other.append({
+                    "action": np.asarray(acts[int(idx_s)], dtype=np.float32),
+                    "source": srcs[int(idx_s)],
+                    "screen_score": float(screen[int(idx_s)]),
+                })
+                if len(screen_other) >= 15:
+                    break
+            return {
+                "strategy": self.strategy,
+                "stage_counts": stage_counts,
+                "n_screen_evaluated": len(screen),
+                "n_robust_evaluated": len(top),
+                "n_lookahead_evaluated": len(look_totals) if look_totals is not None else (len(top) if v2_info else 0),
+                "ranked_candidates": ranked,
+                "screen_top_other": screen_other,
+            }
+
         if self.lookahead_k > 0 and self.strategy == "v2":
             i_best, info = self._strategy_v2(board, acts, screen, top, scores)
             best_act = np.asarray(acts[i_best], dtype=np.float32)
@@ -679,12 +758,15 @@ class ShotPlanner:
                 seconds=time.monotonic() - t0, shot_type=classify_shot(self.cfg, board, best_act),
                 alternatives=alternatives, my_next_value=info["value"], opp_next_value=0.0,
                 keeps_turn=info["keeps_turn"] >= 0.5,
+                diagnostics=_build_diag(i_best, v2_info=info),
             )
+        totals: dict[int, float] | None = None
+        details: dict[int, tuple[float, float, bool]] | None = None
         if self.lookahead_k > 0:
-            packed_break = self._is_packed_rack(board)
-            totals: dict[int, float] = {}
-            details: dict[int, tuple[float, float, bool]] = {}
-            for idx in [int(i) for i in np.argsort(scores)[::-1][: self.lookahead_k]]:
+            totals = {}
+            details = {}
+            look_pool = sorted(elig, key=lambda i: float(scores[i]), reverse=True)[: self.lookahead_k]
+            for idx in look_pool:
                 b_pos, ang, pwr = decode_action(acts[top[idx]], self.cfg)
                 _, _, foul, after, cont = simulate_full(
                     self.cfg, board, float(b_pos), float(ang), float(pwr), self.reward_cfg, self.opp_penalty
@@ -719,6 +801,7 @@ class ShotPlanner:
             my_next_value=float(my_next),
             opp_next_value=float(opp_next),
             keeps_turn=bool(keeps_turn),
+            diagnostics=_build_diag(top[b], look_totals=totals, look_details=details),
         )
 
 

@@ -138,14 +138,18 @@ def place(dst: np.ndarray, spr: np.ndarray, cx: float, cy: float, k: float,
         d[:] = d * (1 - a) + s[:, :, :3] * a
 
 
-def hue_shift(spr: np.ndarray, deg: float, sat: float = 1.0) -> np.ndarray:
-    """Rotate the hue (degrees) and scale saturation of a BGRA float sprite."""
-    if deg == 0.0 and sat == 1.0:
+def hue_shift(spr: np.ndarray, deg: float, sat: float = 1.0, val: float = 1.0, warmth: float = 0.0) -> np.ndarray:
+    """Rotate hue (degrees) and scale saturation, value, and warm/cool balance of a BGRA float sprite."""
+    if deg == 0.0 and sat == 1.0 and val == 1.0 and warmth == 0.0:
         return spr
     hsv = cv2.cvtColor(np.clip(spr[:, :, :3], 0, 255).astype(np.uint8), cv2.COLOR_BGR2HSV).astype(np.float32)
     hsv[:, :, 0] = (hsv[:, :, 0] + deg / 2.0) % 180.0
     hsv[:, :, 1] = np.clip(hsv[:, :, 1] * sat, 0, 255)
+    hsv[:, :, 2] = np.clip(hsv[:, :, 2] * val, 0, 255)
     bgr = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR).astype(np.float32)
+    if warmth != 0.0:
+        bgr[:, :, 0] = np.clip(bgr[:, :, 0] * (1.0 - warmth), 0, 255)
+        bgr[:, :, 2] = np.clip(bgr[:, :, 2] * (1.0 + warmth), 0, 255)
     return np.dstack([bgr, spr[:, :, 3]])
 
 
@@ -191,6 +195,8 @@ class Scene:
     table: str = "Paris_Stage"
     table_hue: float = 0.0
     table_sat: float = 1.0
+    table_val: float = 1.0
+    table_warmth: float = 0.0
     pieces: list[Piece] = field(default_factory=list)
     background: np.ndarray | None = None  # BGR float32 SCREEN_H x SCREEN_W, drawn behind the table
     px_per_unit: float = PX_PER_UNIT
@@ -207,7 +213,8 @@ def render(scene: Scene) -> tuple[np.ndarray, list[dict]]:
     s = scene.px_per_unit / PX_PER_UNIT
     img = (scene.background.astype(np.float32).copy() if scene.background is not None
            else np.full((SCREEN_H, SCREEN_W, 3), (30, 30, 110), np.float32))
-    tab = hue_shift(load_sprite(f"Table_{scene.table}"), scene.table_hue, scene.table_sat)
+    tab = hue_shift(load_sprite(f"Table_{scene.table}"), scene.table_hue, scene.table_sat,
+                    scene.table_val, scene.table_warmth)
     place(img, tab, *scene.centre, TABLE_SCALE * s)
     for sx in (-1, 1):
         for sy in (-1, 1):

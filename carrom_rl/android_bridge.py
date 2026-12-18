@@ -443,6 +443,7 @@ def execute_shot_adb(
     grab_frame: Callable[[], np.ndarray] | None = None,
     verify_slider: bool = True,
     on_before_shot: Callable[[], None] | None = None,
+    exec_log: dict | None = None,
 ) -> tuple[float, float] | None:
     """Execute the two-step Carrom Pool shot via ADB with closed-loop slider positioning.
 
@@ -455,6 +456,26 @@ def execute_shot_adb(
     )
     sx, sy, dx, dy = shot_swipe
     target_x = cfg.baseline_x_from_pos(baseline_pos)
+    if exec_log is not None:
+        exec_log.update({
+            "verify_slider": bool(verify_slider and detector is not None),
+            "player": int(player),
+            "target_baseline_pos": float(baseline_pos),
+            "target_baseline_x": float(target_x),
+            "nominal_slider_swipe": [float(v) for v in slider_swipe],
+            "nominal_shot_swipe": [float(sx), float(sy), float(dx), float(dy)],
+            "touch_params": {
+                "drag_radius": float(cfg.drag_radius),
+                "min_pull": float(cfg.min_pull),
+                "angle_bias_rad": float(cfg.angle_bias_rad),
+                "touch_offset_x": float(cfg.touch_offset_x),
+                "touch_offset_y": float(cfg.touch_offset_y),
+            },
+            "slider_attempts": [],
+            "actual_striker_before_shot": None,
+            "actual_striker_screen_px": None,
+            "actual_shot_swipe": None,
+        })
 
     if verify_slider and detector is not None:
         cap_fn = grab_frame if grab_frame is not None else adb.screencap
@@ -515,6 +536,19 @@ def execute_shot_adb(
                 n = max(3, int(math.ceil(abs(leg - pos_x) / 20.0)))
                 pts += [(pos_x + (leg - pos_x) * (i / n), cur_ky) for i in range(1, n + 1)]
                 pos_x = leg
+            attempt_rec = {
+                "attempt": int(attempt),
+                "cur_x_canon": float(cur_x),
+                "err_x_canon": float(err_x),
+                "cur_kx": float(cur_kx),
+                "cur_ky": float(cur_ky),
+                "tgt_x": float(tgt_x),
+                "method": "drag_path",
+                "pts": [[float(px), float(py)] for px, py in pts],
+                "step_s": 0.015,
+                "hold_ms": 130,
+                "timeout": False,
+            }
             try:
                 adb.drag_path(pts, step_s=0.015, hold_ms=130)
             except AdbTimeout as exc:
@@ -522,11 +556,22 @@ def execute_shot_adb(
                 try:
                     adb.drag_path(pts, step_s=0.015, hold_ms=130)
                 except AdbTimeout as exc2:
+                    attempt_rec["timeout"] = True
+                    if exec_log is not None:
+                        exec_log["slider_attempts"].append(attempt_rec)
                     print(f"  [Exec] {exc2} -> skipping this shot (check USB/adb)", flush=True)
                     return None
             except Exception:
+                attempt_rec["method"] = "swipe_fallback"
+                attempt_rec["duration_ms"] = 150
+                attempt_rec["hold_ms"] = 50
                 adb.swipe(cur_kx, cur_ky, tgt_x, cur_ky, duration_ms=150, hold_ms=50)
             cur_det = _wait_striker_settled(detector, cap_fn, layout, player, fast)
+            attempt_rec["settled_striker"] = (
+                None if (cur_det is None or cur_det.striker is None) else [float(cur_det.striker[0]), float(cur_det.striker[1])]
+            )
+            if exec_log is not None:
+                exec_log["slider_attempts"].append(attempt_rec)
 
         if cur_det is not None and cur_det.active_player == player and cur_det.striker is not None:
             actual_striker = (float(cur_det.striker[0]), float(cur_det.striker[1]))
@@ -534,6 +579,9 @@ def execute_shot_adb(
                 actual_sx, actual_sy = detector.to_screen(*cur_det.striker, layout)
             else:
                 actual_sx, actual_sy = layout.from_canonical(*cur_det.striker)
+            if exec_log is not None:
+                exec_log["actual_striker_before_shot"] = [float(actual_striker[0]), float(actual_striker[1])]
+                exec_log["actual_striker_screen_px"] = [float(actual_sx), float(actual_sy)]
             vx, vy = dx - sx, dy - sy
             margin = 5.0
             sc = 1.0
@@ -552,6 +600,14 @@ def execute_shot_adb(
         x1, y1, x2, y2 = slider_swipe
         if abs(x2 - x1) > 4.0:
             print(f"  [Exec] slider {x1:.0f}->{x2:.0f}px", flush=True)
+            attempt_rec = {
+                "attempt": 0,
+                "method": "open_loop_swipe",
+                "pts": [[float(x1), float(y1)], [float(x2), float(y2)]],
+                "duration_ms": 135,
+                "hold_ms": 35,
+                "timeout": False,
+            }
             try:
                 adb.swipe(x1, y1, x2, y2, duration_ms=135, hold_ms=35)
             except AdbTimeout as exc:
@@ -559,16 +615,37 @@ def execute_shot_adb(
                 try:
                     adb.swipe(x1, y1, x2, y2, duration_ms=135, hold_ms=35)
                 except AdbTimeout as exc2:
+                    attempt_rec["timeout"] = True
+                    if exec_log is not None:
+                        exec_log["slider_attempts"].append(attempt_rec)
                     print(f"  [Exec] {exc2} -> skipping this shot (check USB/adb)", flush=True)
                     return None
+            if exec_log is not None:
+                exec_log["slider_attempts"].append(attempt_rec)
             time.sleep(0.22)
 
     print(f"  [Exec] shot swipe ({sx:.0f},{sy:.0f})->({dx:.0f},{dy:.0f})", flush=True)
+    if exec_log is not None:
+        exec_log["actual_shot_swipe"] = {
+            "sx": float(sx),
+            "sy": float(sy),
+            "dx": float(dx),
+            "dy": float(dy),
+            "drag_dx_px": float(dx - sx),
+            "drag_dy_px": float(dy - sy),
+            "drag_dist_px": float(math.hypot(dx - sx, dy - sy)),
+            "duration_ms": 220,
+            "hold_ms": 65,
+            "backend": adb.last_touch_backend,
+            "timeout": False,
+        }
     if on_before_shot is not None:
         on_before_shot()  # e.g. start high-rate frame recording for trajectory calibration
     try:
         adb.swipe(sx, sy, dx, dy, duration_ms=220, hold_ms=65)
     except AdbTimeout as exc:
+        if exec_log is not None and exec_log.get("actual_shot_swipe") is not None:
+            exec_log["actual_shot_swipe"]["timeout"] = True
         # Not retried: the swipe may already have fired; the main loop detects a skipped shot and re-plans.
         print(f"  [Exec] {exc} (shot not retried)", flush=True)
     return actual_striker

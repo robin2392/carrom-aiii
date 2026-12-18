@@ -144,7 +144,17 @@ def read_slider_state(
     knob_diff_max = float(diff.max()) if diff.size else 0.0
     knob_cols = np.where(diff > max(12.0, 0.5 * knob_diff_max))[0]
     knob_x = float(x0 + np.median(knob_cols)) if len(knob_cols) else None
-    active = (sat_diff > 15.0) or (val_diff > 70.0 and knob_diff_max >= 55.0) or (knob_diff_max >= 50.0 and val_diff > 60.0 and knob_x is not None)
+    # Active striker knob pixels (table-color invariant: works on bright green/teal tables where
+    # tablecloth brightness >= wooden slider track so val_diff <= 10). Top HUD coins/digits are < 0.6%.
+    white_knob_frac = float(((bar_hsv[:, :, 2] >= 195) & (bar_hsv[:, :, 1] <= 90)).mean())
+    # Require positive brightness contrast alongside sat_diff so HUD prize coins at top_slider_y
+    # cannot falsely trigger active=True against a darker backdrop (val_diff <= 0).
+    active = (
+        (white_knob_frac >= 0.025 and knob_x is not None)
+        or (sat_diff > 15.0 and val_diff > 20.0)
+        or (val_diff > 70.0 and knob_diff_max >= 55.0)
+        or (knob_diff_max >= 50.0 and val_diff > 60.0 and knob_x is not None)
+    )
     return active, knob_x, (float(y) if knob_x is not None else None), val_diff
 
 
@@ -422,6 +432,57 @@ class VisionDetector:
             p1_pucks = list(pucks)
 
         queen_pos = best_queen[1] if best_queen is not None else None
+        diag_coins: list[dict] = []
+        for cx, cy, r, cls_id, conf in kept_boxes:
+            if cls_id != 0:
+                continue
+            nx = float(np.clip(cx / max(1, bw), 0.0, 1.0))
+            ny = float(np.clip(1.0 - cy / max(1, bh), 0.0, 1.0))
+            team = "p0" if (nx, ny) in p0_pucks and (nx, ny) not in p1_pucks else ("p1" if (nx, ny) in p1_pucks and (nx, ny) not in p0_pucks else "both")
+            diag_coins.append({
+                "screen": [float(layout.board_left + cx), float(layout.board_top + cy)],
+                "canon": [nx, ny],
+                "conf": float(conf),
+                "team": team,
+                "accepted": True,
+            })
+        self.last_diag = {
+            "detector": "vision_v1",
+            "screen_wh": [int(frame.shape[1]), int(frame.shape[0])],
+            "board_bounds_px": [
+                float(layout.board_left),
+                float(layout.board_top),
+                float(layout.board_left + bw),
+                float(layout.board_top + bh),
+            ],
+            "coins": diag_coins,
+            "striker": (
+                None
+                if striker_pos is None
+                else {
+                    "screen": list(layout.from_canonical(*striker_pos)),
+                    "canon": [float(striker_pos[0]), float(striker_pos[1])],
+                    "conf": float(chosen_striker[0]) if chosen_striker is not None else 0.0,
+                    "slider_fallback": chosen_striker is None,
+                }
+            ),
+            "queen": (
+                None
+                if best_queen is None
+                else {
+                    "screen": list(layout.from_canonical(*best_queen[1])),
+                    "canon": [float(best_queen[1][0]), float(best_queen[1][1])],
+                    "conf": float(best_queen[0]),
+                }
+            ),
+            "slider": {
+                "slider_player": slider_player,
+                "bot": {"active": bool(bot_active), "kx": bot_kx, "ky": bot_ky, "vd": float(bot_vd)},
+                "top": {"active": bool(top_active), "kx": top_kx, "ky": top_ky, "vd": float(top_vd)},
+            },
+            "obscured": bool(obscured),
+            "has_distinct_sides": bool(distinct_sides),
+        }
         return DetectionResult(
             pucks=pucks,
             queen=queen_pos,
@@ -509,6 +570,8 @@ def wait_for_turn_ready(
     settle_gap_s: float = 0.22,
     max_wait_s: float = 12.0,
     both_sides: bool = False,
+    status_out: dict | None = None,
+    confirm_top_s: float = 0.55,
 ) -> tuple[np.ndarray, DetectionResult] | None:
     """Wait until two frames >= `settle_gap_s` apart show zero puck motion and striker on baseline."""
     import time
@@ -518,6 +581,13 @@ def wait_for_turn_ready(
     deadline = time.monotonic() + max_wait_s
     prev = grab_frame()
     prev_gray = cv2.cvtColor(prev[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+    checks = 0
+    settled = 0
+    last_pdiff: float | None = None
+    last_det: DetectionResult | None = None
+    last_diag: dict | None = None
+    top_confirm_since: float | None = None
+    top_anchor: tuple[float, float] | None = None
 
     while time.monotonic() < deadline:
         t_cap0 = time.monotonic()
@@ -528,13 +598,60 @@ def wait_for_turn_ready(
             cur = grab_frame()
         cur_gray = cv2.cvtColor(cur[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
         pixel_diff = float(np.mean(np.abs(cur_gray.astype(np.float32) - prev_gray.astype(np.float32))))
+        checks += 1
+        last_pdiff = pixel_diff
         if pixel_diff <= 1.4:
+            settled += 1
             det = detector.detect_frame(cur, layout)
+            last_det = det
+            last_diag = getattr(detector, "last_diag", None)
             if not det.obscured:
-                if both_sides and det.striker_on_any_baseline and (det.slider_active or det.active_player == 1):
+                if det.slider_active and (det.striker_on_baseline or (both_sides and det.striker_on_any_baseline)):
                     return cur, det
-                if det.slider_active and det.striker_on_baseline:
-                    return cur, det
+                # Opponent top turn (without top slider): require striker cleanly centred on top
+                # baseline [0.21..0.79, 0.815..0.865] and stationary across `confirm_top_s` so
+                # a sliding/despawning bottom striker near the top rail is never mistaken for a turn switch.
+                if both_sides and det.striker is not None and not det.slider_active:
+                    sx, sy = det.striker
+                    if 0.21 <= sx <= 0.79 and 0.815 <= sy <= 0.865:
+                        now = time.monotonic()
+                        if top_anchor is None or math.hypot(sx - top_anchor[0], sy - top_anchor[1]) > 0.025:
+                            top_confirm_since = now
+                            top_anchor = (sx, sy)
+                        elif top_confirm_since is not None and (now - top_confirm_since) >= confirm_top_s:
+                            return cur, det
+                        prev, prev_gray = cur, cur_gray
+                        continue
+            top_confirm_since = None
+            top_anchor = None
+        else:
+            top_confirm_since = None
+            top_anchor = None
         prev, prev_gray = cur, cur_gray
+
+    if status_out is not None:
+        status_out.clear()
+        status_out["checks"] = checks
+        status_out["settled"] = settled
+        status_out["last_pdiff"] = last_pdiff
+        if last_det is None:
+            summary = f"animating (0/{checks} settled, pdiff={last_pdiff:.2f})" if last_pdiff is not None else "no frames"
+        elif last_det.obscured:
+            nm = last_diag.get("n_mid") if isinstance(last_diag, dict) else "?"
+            summary = f"obscured (n_mid={nm})"
+        elif last_det.striker is None:
+            summary = f"no striker detected (slider_act={last_det.slider_active})"
+        elif last_det.active_player == 1 and not both_sides:
+            summary = f"opponent turn (striker top y={last_det.striker[1]:.2f})"
+        elif not last_det.striker_on_baseline:
+            summary = f"striker off bottom base (x={last_det.striker[0]:.2f}, y={last_det.striker[1]:.2f})"
+        elif not last_det.slider_active:
+            vd = None
+            if isinstance(last_diag, dict) and isinstance(last_diag.get("slider"), dict):
+                vd = last_diag["slider"].get("bot", {}).get("vd")
+            summary = f"bottom slider inactive (bot_vd={vd})" if vd is not None else "slider inactive"
+        else:
+            summary = f"unknown ({settled}/{checks} settled)"
+        status_out["summary"] = summary
 
     return None

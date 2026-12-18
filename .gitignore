@@ -3,18 +3,34 @@
 venv/
 env/
 
-# Python caches
+# Python / tool caches
 __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Local secrets & runtime logs/scratch
+# Editor / IDE settings
+.vscode/
+.idea/
+
+# Local secrets & runtime logs/artifacts/captures
 data/settings.json
 data/*.log
+data/runs/
 data/recordings/
 data/failed_recordings/
 data/phone_frames/
+data/vision_real/
+data/video/
+data/ab_results/
 data/last_shot.png
 data/emu_probe_*.png
+data/*.png
+data/*.jpg
+data/*.jpeg
+data/*.mp4
+data/*.avi
 *.tmp
+*.bak

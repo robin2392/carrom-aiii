@@ -30,6 +30,7 @@ import numpy as np
 
 from carrom_rl.android_bridge import AdbBridge, AdbTimeout, capture_scrcpy_window, execute_shot_adb, find_scrcpy_exe
 from carrom_rl.config import RewardConfig, load_board_config
+from carrom_rl.diagnostics import RunDiagnostics
 from carrom_rl.phone_calib import load_phone_layout
 from carrom_rl.learner import DATA, MODELS, SHOTS, STATUS, TRAJS, VERSION, load_settings
 from carrom_rl.planner import Board, ShotPlanner, lookahead_kwargs
@@ -80,6 +81,86 @@ def _to_player(player: int, pts):
 
 def _q_to_player(player: int, q):
     return q if (q is None or player == 0) else rotate_point_180(q)
+
+
+def _eval_post_state(
+    post_det: DetectionResult,
+    detector,
+    player: int,
+    board: Board,
+    both_sides: bool,
+) -> tuple[list, list, object, bool, bool, bool, bool]:
+    post_own_s, post_opp_s = _split_sides(post_det, player)
+    post_own = _to_player(player, post_own_s)
+    post_opp = _to_player(player, post_opp_s)
+    post_q = _q_to_player(player, post_det.queen)
+    post_diag = getattr(detector, "last_diag", None)
+    board_gone = bool(
+        post_det.obscured
+        and isinstance(post_diag, dict)
+        and "pockets" in post_diag
+        and len(post_diag.get("pockets", [])) < 3
+    )
+    turn_switched = (not board_gone) and post_det.active_player is not None and post_det.active_player != player
+    scored = (len(board.own) > len(post_own)) or (board.queen is not None and post_q is None)
+    foul = (not board_gone) and (
+        (len(post_own) > len(board.own))
+        or post_det.obscured
+        or (scored and turn_switched)
+        or (not both_sides and not post_det.striker_on_any_baseline and len(post_own) > 0)
+    )
+    return post_own, post_opp, post_q, board_gone, turn_switched, scored, foul
+
+
+def _resolve_post_shot_state(
+    grab_frame,
+    detector,
+    layout,
+    post_ready,
+    post_frame,
+    post_det: DetectionResult,
+    player: int,
+    board: Board,
+    both_sides: bool,
+    *,
+    recheck_wait_s: float = 1.8,
+    confirm_top_s: float = 1.1,
+    settle_gap_s: float = 0.18,
+):
+    """Re-verify when a scoring shot pauses with our striker on the top baseline (e.g., pot sparks before respawn)."""
+    post_own, post_opp, post_q, board_gone, turn_switched, scored, foul = _eval_post_state(
+        post_det, detector, player, board, both_sides
+    )
+    if scored and turn_switched and not post_det.slider_active and not post_det.obscured:
+        orig_diag = getattr(detector, "last_diag", None)
+        recheck = wait_for_turn_ready(
+            grab_frame, detector, layout, settle_gap_s=settle_gap_s,
+            max_wait_s=recheck_wait_s, both_sides=True, confirm_top_s=confirm_top_s,
+        )
+        if recheck is not None:
+            post_ready = recheck
+            post_frame, post_det = post_ready
+        else:
+            f_end = grab_frame()
+            d_end = detector.detect_frame(f_end, layout)
+            if d_end.obscured or (d_end.slider_active and d_end.striker_on_baseline):
+                post_frame, post_det = f_end, d_end
+                post_ready = (post_frame, post_det) if not d_end.obscured else None
+            elif orig_diag is not None:
+                detector.last_diag = orig_diag
+        post_own, post_opp, post_q, board_gone, turn_switched, scored, foul = _eval_post_state(
+            post_det, detector, player, board, both_sides
+        )
+    cached_ready = None
+    if (
+        post_ready is not None
+        and not board_gone
+        and not post_det.obscured
+        and (post_det.pucks or post_det.queen is not None)
+        and ((both_sides and post_det.striker_on_any_baseline) or post_det.striker_on_baseline)
+    ):
+        cached_ready = (post_frame, post_det)
+    return post_ready, post_frame, post_det, cached_ready, post_own, post_opp, post_q, board_gone, turn_switched, scored, foul
 
 
 BREAK_FILE = DATA / "break_shot.json"
@@ -304,16 +385,33 @@ def main() -> int:
     recent: list[dict] = []
     cached_ready = None
     shot_num = 0
+    run_diag = RunDiagnostics(
+        DATA / "runs",
+        metadata={
+            "device_mode": "phone",
+            "serial": adb.serial,
+            "model": model_name,
+            "vision": type(detector).__name__,
+            "physics": engine_label(),
+            "models_version": models.version,
+            "settings": settings,
+            "both_sides": both_sides,
+        },
+    )
+    print(f"  diagnostics: {run_diag.run_dir}")
     print(f"=== Playing ({'both sides' if both_sides else 'bottom side only'}). Press Ctrl+C to stop. ===")
     try:
         while True:
             if models.reload():
                 planner.set_models(models.cfg, models.net)
+            wait_status: dict = {}
             ready = cached_ready or wait_for_turn_ready(grab_frame, detector, layout, settle_gap_s=0.20,
-                                                       max_wait_s=15.0, both_sides=both_sides)
+                                                       max_wait_s=15.0, both_sides=both_sides, status_out=wait_status)
             cached_ready = None
             if ready is None:
-                print("[Waiting] board not settled / striker not on a baseline...")
+                reason = wait_status.get("summary")
+                detail = f" ({reason})" if reason else ""
+                print(f"[Waiting] board not settled / striker not on a baseline{detail}...")
                 time.sleep(0.35)
                 continue
             pre_frame, pre_det = ready
@@ -335,6 +433,23 @@ def main() -> int:
             shot_num += 1
             cv2.imwrite(str(DATA / "last_shot.png"),
                         detector.render_overlay(pre_frame, layout, pre_det, action=screen, player=player))
+            try:
+                run_diag.record_pre_shot(
+                    shot_num=shot_num,
+                    pre_frame=pre_frame,
+                    pre_det=pre_det,
+                    detector=detector,
+                    layout=layout,
+                    cfg=models.cfg,
+                    player=player,
+                    board=board,
+                    plan=plan,
+                    canon_action=canon,
+                    screen_action=screen,
+                    opp_penalty=planner.opp_penalty,
+                )
+            except Exception as exc:
+                print(f"  [Diag] pre-shot log error: {exc}", flush=True)
             try:  # raw pre-shot frame + what vision saw, for diagnosing vision mistakes later
                 fdir = DATA / "phone_frames" / "shots"
                 fdir.mkdir(parents=True, exist_ok=True)
@@ -354,9 +469,11 @@ def main() -> int:
             pre_all = _to_player(player, pre_det.pucks)
             pre_q = _q_to_player(player, pre_det.queen)
             fast = capture_scrcpy_window(layout.screen_w, layout.screen_h, titles) is not None
+            exec_log: dict = {}
             actual = execute_shot_adb(adb, layout, models.cfg, *screen, det=pre_det, player=player, detector=detector,
                                       grab_frame=grab_frame, verify_slider=True,
-                                      on_before_shot=recorder.start if fast else None)
+                                      on_before_shot=recorder.start if fast else None,
+                                      exec_log=exec_log)
             striker_x = None if actual is None else (float(actual[0]) if player == 0 else 1.0 - float(actual[0]))
 
             traj_id = None
@@ -380,17 +497,15 @@ def main() -> int:
                 post_det = detector.detect_frame(post_frame, layout)
             else:
                 post_frame, post_det = post_ready
-                if (post_det.pucks or post_det.queen is not None) and (
-                        (both_sides and post_det.striker_on_any_baseline) or post_det.striker_on_baseline):
-                    cached_ready = post_ready
-
-            post_own_s, _ = _split_sides(post_det, player)
-            post_own = _to_player(player, post_own_s)
-            post_q = _q_to_player(player, post_det.queen)
-            turn_switched = post_det.active_player is not None and post_det.active_player != player
-            scored = (len(board.own) > len(post_own)) or (board.queen is not None and post_q is None)
-            foul = ((len(post_own) > len(board.own)) or post_det.obscured or (scored and turn_switched)
-                    or (not both_sides and not post_det.striker_on_any_baseline and len(post_own) > 0))
+            (
+                post_ready, post_frame, post_det, cached_ready,
+                post_own, post_opp, post_q, board_gone, turn_switched, scored, foul,
+            ) = _resolve_post_shot_state(
+                grab_frame, detector, layout, post_ready, post_frame, post_det, player, board, both_sides
+            )
+            if board_gone:
+                cached_ready = None
+                print("  [Match] board exited after shot (match finished -> ignoring lobby overlay as foul)", flush=True)
 
             # did the shot actually fire?
             moved = (len(pre_det.pucks) != len(post_det.pucks)) or ((pre_det.queen is None) != (post_det.queen is None))
@@ -398,6 +513,19 @@ def main() -> int:
                 moved = max(math.hypot(a[0] - b[0], a[1] - b[1])
                             for a, b in zip(sorted(pre_det.pucks), sorted(post_det.pucks))) > 0.008
             if not turn_switched and not scored and not moved and not post_det.obscured:
+                try:
+                    run_diag.record_post_shot(
+                        shot_num=shot_num, exec_log=exec_log, striker_x=striker_x,
+                        angle_bias_used=models.cfg.angle_bias_rad, traj_id=traj_id,
+                        post_frame=post_frame, post_det=post_det, detector=detector,
+                        post_own=post_own, post_opp=post_opp, post_q=post_q,
+                        turn_switched=turn_switched, scored=scored, foul=False, moved=False,
+                        settled=post_ready is not None, reward=0.0,
+                        reward_info={"pucks_pocketed": 0, "queen_gone": False, "queen_covered": False},
+                        sim_match=False, skipped=True,
+                    )
+                except Exception as exc:
+                    print(f"  [Diag] post-shot skip log error: {exc}", flush=True)
                 print(f"  [Skip] the swipe did not fire a shot (striker at {striker_x}); retrying with a fresh look")
                 continue
 
@@ -411,6 +539,18 @@ def main() -> int:
 
             real_pots = int(info["pucks_pocketed"]) + int(bool(info["queen_covered"]))
             sim_match = (not foul) and ((plan.expected_pocketed >= 0.5) == (real_pots > 0))
+            try:
+                run_diag.record_post_shot(
+                    shot_num=shot_num, exec_log=exec_log, striker_x=striker_x,
+                    angle_bias_used=models.cfg.angle_bias_rad, traj_id=traj_id,
+                    post_frame=post_frame, post_det=post_det, detector=detector,
+                    post_own=post_own, post_opp=post_opp, post_q=post_q,
+                    turn_switched=turn_switched, scored=scored, foul=bool(foul), moved=bool(moved),
+                    settled=post_ready is not None, reward=float(reward), reward_info=info,
+                    sim_match=bool(sim_match), skipped=False,
+                )
+            except Exception as exc:
+                print(f"  [Diag] post-shot log error: {exc}", flush=True)
             record = {
                 "t": round(time.time(), 2), "player": player,
                 "pre_pucks": _pts(pre_all), "pre_queen": None if pre_q is None else _pts([pre_q])[0],

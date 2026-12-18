@@ -322,6 +322,7 @@ class GamePhysicsWorld:
         if init_spin and n:
             wx[0], wy[0] = float(init_spin[0]), float(init_spin[1])
         frame_log = getattr(self, "_frame_log", None)
+        event_log = getattr(self, "_event_log", None)
         edges = self._edges
         pockets = tb.pockets
         use_gate = self.pocket_rule == "gate"
@@ -421,6 +422,16 @@ class GamePhysicsWorld:
                     i = ev[1]
                     nx, ny, _ = edges[ev[2]]
                     self._wall(i, nx, ny, vx, vy, wx, wy, wz, R[i], E[i], tb.cushion_restitution)
+                    if event_log is not None:
+                        event_log.append({
+                            "type": "cushion",
+                            "frame": int(frames),
+                            "t_s": round(float(frames * FRAME_REAL - rem), 4),
+                            "a_idx": int(i),
+                            "edge_normal": [round(float(nx), 4), round(float(ny), 4)],
+                            "pos": [round(px[i] / GAME_SCALE + 0.5, 5), round(py[i] / GAME_SCALE + 0.5, 5)],
+                            "v_after": [round(vx[i] / V_GAME_PER_CANON, 4), round(vy[i] / V_GAME_PER_CANON, 4)],
+                        })
                     if i == 0 and first_contact is None:
                         striker_cushions += 1
                 else:
@@ -428,6 +439,18 @@ class GamePhysicsWorld:
                     if first_contact is None and (a_i == 0 or b_i == 0):
                         first_contact = b_i if a_i == 0 else a_i
                     self._disc_disc(a_i, b_i, px, py, vx, vy, wz, R, M)
+                    if event_log is not None:
+                        event_log.append({
+                            "type": "disc_disc",
+                            "frame": int(frames),
+                            "t_s": round(float(frames * FRAME_REAL - rem), 4),
+                            "a_idx": int(a_i),
+                            "b_idx": int(b_i),
+                            "pos_a": [round(px[a_i] / GAME_SCALE + 0.5, 5), round(py[a_i] / GAME_SCALE + 0.5, 5)],
+                            "pos_b": [round(px[b_i] / GAME_SCALE + 0.5, 5), round(py[b_i] / GAME_SCALE + 0.5, 5)],
+                            "v_a_after": [round(vx[a_i] / V_GAME_PER_CANON, 4), round(vy[a_i] / V_GAME_PER_CANON, 4)],
+                            "v_b_after": [round(vx[b_i] / V_GAME_PER_CANON, 4), round(vy[b_i] / V_GAME_PER_CANON, 4)],
+                        })
                     if record_first_velocity:
                         for k2 in (a_i, b_i):
                             if k2 != 0 and k2 not in first_vel:
@@ -452,6 +475,16 @@ class GamePhysicsWorld:
                     if d2 <= CAP_R2[i]:
                         if use_gate and vx[i] * vx[i] + vy[i] * vy[i] > GATE[i] * GATE[i]:
                             continue
+                        if event_log is not None:
+                            event_log.append({
+                                "type": "pocket",
+                                "frame": int(frames),
+                                "t_s": round(float(frames * FRAME_REAL), 4),
+                                "a_idx": int(i),
+                                "pocket": [round(qx / GAME_SCALE + 0.5, 5), round(qy / GAME_SCALE + 0.5, 5)],
+                                "pos": [round(px[i] / GAME_SCALE + 0.5, 5), round(py[i] / GAME_SCALE + 0.5, 5)],
+                                "speed": round(math.hypot(vx[i], vy[i]) / V_GAME_PER_CANON, 4),
+                            })
                         act[i] = False
                         vx[i] = vy[i] = wx[i] = wy[i] = wz[i] = 0.0
                         if i == 0:
