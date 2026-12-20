@@ -89,23 +89,26 @@ def _eval_post_state(
     player: int,
     board: Board,
     both_sides: bool,
+    *,
+    win_confirmed: bool = False,
+    returned_after_popup: bool = False,
 ) -> tuple[list, list, object, bool, bool, bool, bool]:
     post_own_s, post_opp_s = _split_sides(post_det, player)
     post_own = _to_player(player, post_own_s)
     post_opp = _to_player(player, post_opp_s)
     post_q = _q_to_player(player, post_det.queen)
     post_diag = getattr(detector, "last_diag", None)
+    cleared_all = (len(board.own) > 0) and (len(post_own) == 0) and (post_q is None)
     board_gone = bool(
-        post_det.obscured
-        and isinstance(post_diag, dict)
-        and "pockets" in post_diag
-        and len(post_diag.get("pockets", [])) < 3
+        (post_det.obscured and isinstance(post_diag, dict) and "pockets" in post_diag and len(post_diag.get("pockets", [])) < 3)
+        or (win_confirmed and cleared_all and (post_det.obscured or (post_det.active_player is not None and post_det.active_player != player) or not post_det.slider_active))
     )
     turn_switched = (not board_gone) and post_det.active_player is not None and post_det.active_player != player
     scored = (len(board.own) > len(post_own)) or (board.queen is not None and post_q is None)
     foul = (not board_gone) and (
         (len(post_own) > len(board.own))
         or post_det.obscured
+        or (returned_after_popup and len(post_own) > 0)
         or (scored and turn_switched)
         or (not both_sides and not post_det.striker_on_any_baseline and len(post_own) > 0)
     )
@@ -127,12 +130,14 @@ def _resolve_post_shot_state(
     confirm_top_s: float = 1.1,
     settle_gap_s: float = 0.18,
 ):
-    """Re-verify when a scoring shot pauses with our striker on the top baseline (e.g., pot sparks before respawn)."""
+    """Re-verify when a scoring shot pauses near the top baseline or clears all coins (YOU WIN / Coin Rewards)."""
     post_own, post_opp, post_q, board_gone, turn_switched, scored, foul = _eval_post_state(
         post_det, detector, player, board, both_sides
     )
-    if scored and turn_switched and not post_det.slider_active and not post_det.obscured:
+    cleared_suspect = (len(board.own) > 0) and (len(post_own) == 0) and (post_q is None) and (turn_switched or post_det.obscured)
+    if (scored and turn_switched and not post_det.slider_active and not post_det.obscured) or (cleared_suspect and not board_gone):
         orig_diag = getattr(detector, "last_diag", None)
+        saw_popup = bool(post_det.obscured)
         recheck = wait_for_turn_ready(
             grab_frame, detector, layout, settle_gap_s=settle_gap_s,
             max_wait_s=recheck_wait_s, both_sides=True, confirm_top_s=confirm_top_s,
@@ -143,13 +148,16 @@ def _resolve_post_shot_state(
         else:
             f_end = grab_frame()
             d_end = detector.detect_frame(f_end, layout)
-            if d_end.obscured or (d_end.slider_active and d_end.striker_on_baseline):
+            if d_end.obscured or (d_end.slider_active and d_end.striker_on_baseline) or (
+                cleared_suspect and len(_split_sides(d_end, player)[0]) > 0
+            ):
                 post_frame, post_det = f_end, d_end
                 post_ready = (post_frame, post_det) if not d_end.obscured else None
             elif orig_diag is not None:
                 detector.last_diag = orig_diag
         post_own, post_opp, post_q, board_gone, turn_switched, scored, foul = _eval_post_state(
-            post_det, detector, player, board, both_sides
+            post_det, detector, player, board, both_sides,
+            win_confirmed=True, returned_after_popup=(cleared_suspect and saw_popup),
         )
     cached_ready = None
     if (
@@ -405,7 +413,8 @@ def main() -> int:
             if models.reload():
                 planner.set_models(models.cfg, models.net)
             wait_status: dict = {}
-            ready = cached_ready or wait_for_turn_ready(grab_frame, detector, layout, settle_gap_s=0.20,
+            had_cached = cached_ready is not None
+            ready = cached_ready or wait_for_turn_ready(grab_frame, detector, layout, settle_gap_s=0.14,
                                                        max_wait_s=15.0, both_sides=both_sides, status_out=wait_status)
             cached_ready = None
             if ready is None:
@@ -416,10 +425,10 @@ def main() -> int:
                 continue
             pre_frame, pre_det = ready
             if hasattr(detector, "_vote_teams"):
-                # turn-start glint makes our coins look like the opponent's for a moment: a few more
-                # frames let vision2's per-coin vote settle (the board is still, we have not moved)
-                for _ in range(3):
-                    time.sleep(0.25)
+                # Turn-start glint sweeps briefly over own coins: grab 1-2 quick extra frames to confirm votes.
+                n_glint = 1 if had_cached else 2
+                for _ in range(n_glint):
+                    time.sleep(0.08 if had_cached else 0.10)
                     f2 = grab_frame()
                     d2 = detector.detect_frame(f2, layout)
                     if not d2.obscured and d2.striker is not None and len(d2.pucks) == len(pre_det.pucks):
@@ -431,8 +440,8 @@ def main() -> int:
                 continue
 
             shot_num += 1
-            cv2.imwrite(str(DATA / "last_shot.png"),
-                        detector.render_overlay(pre_frame, layout, pre_det, action=screen, player=player))
+            overlay_vis = detector.render_overlay(pre_frame, layout, pre_det, action=screen, player=player)
+            run_diag.submit_io(cv2.imwrite, str(DATA / "last_shot.png"), overlay_vis)
             try:
                 run_diag.record_pre_shot(
                     shot_num=shot_num,
@@ -455,11 +464,13 @@ def main() -> int:
                 fdir.mkdir(parents=True, exist_ok=True)
                 if len(list(fdir.glob("*.jpg"))) < 300:
                     stem = time.strftime("%Y%m%d-%H%M%S")
-                    cv2.imwrite(str(fdir / f"{stem}.jpg"), pre_frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
-                    (fdir / f"{stem}.json").write_text(json.dumps({
+                    pf_copy = pre_frame.copy()
+                    meta_txt = json.dumps({
                         "shot": shot_num, "player": player, "own": len(board.own), "opp": len(board.opp),
                         "queen": pre_det.queen, "striker": pre_det.striker, "p0": pre_det.p0_pucks,
-                        "p1": pre_det.p1_pucks, "plan": plan.shot_type, "exp": plan.expected_pocketed}))
+                        "p1": pre_det.p1_pucks, "plan": plan.shot_type, "exp": plan.expected_pocketed})
+                    run_diag.submit_io(cv2.imwrite, str(fdir / f"{stem}.jpg"), pf_copy, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                    run_diag.submit_io((fdir / f"{stem}.json").write_text, meta_txt, "utf-8")
             except Exception:
                 pass
             print(f"[Shot {shot_num} | P{player}] own={len(board.own)} opp={len(board.opp)} queen={board.queen is not None}"
@@ -476,22 +487,17 @@ def main() -> int:
                                       exec_log=exec_log)
             striker_x = None if actual is None else (float(actual[0]) if player == 0 else 1.0 - float(actual[0]))
 
+            # Overlap trajectory recording with settle polling instead of a blind 1.5s sleep.
+            time.sleep(0.45 if (fast and recorder.is_recording) else 0.55)
+            post_ready = wait_for_turn_ready(grab_frame, detector, layout, settle_gap_s=0.14, max_wait_s=12.0,
+                                             both_sides=True)
             traj_id = None
             if fast and recorder.is_recording:
-                time.sleep(TRAJ_SECONDS)
                 traj_id, _ = recorder.stop_and_save({
                     "player": player, "action": [float(x) for x in canon], "angle_bias_used": models.cfg.angle_bias_rad,
                     "touch": adb.last_touch_backend,
                     "striker_x": striker_x, "pre_pucks": _pts(pre_all), "pre_queen": None if pre_q is None else _pts([pre_q])[0],
-                })
-                if traj_id:
-                    recorder.flush()
-                    jobs.put(RECORDINGS / traj_id)
-            else:
-                time.sleep(0.9)
-
-            post_ready = wait_for_turn_ready(grab_frame, detector, layout, settle_gap_s=0.20, max_wait_s=12.0,
-                                             both_sides=True)
+                }, on_written=lambda tid: jobs.put(RECORDINGS / tid))
             if post_ready is None:
                 post_frame = grab_frame()
                 post_det = detector.detect_frame(post_frame, layout)
@@ -584,6 +590,7 @@ def main() -> int:
         planner.close()
         adb.close_touch()
         recorder.flush()
+        run_diag.close()
         jobs.put(None)
         if scrcpy_proc is not None and scrcpy_proc.poll() is None:
             scrcpy_proc.terminate()

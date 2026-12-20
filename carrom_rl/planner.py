@@ -211,16 +211,79 @@ def end_turn(cfg: BoardConfig, after: Board, foul: bool) -> Board:
     return b
 
 
+def _power_penalty(power: float) -> float:
+    """Tie-breaker favoring crisp [0.68, 0.85] shots over lip-stalling soft pulls or extreme blasts."""
+    p = float(power)
+    return 0.35 * max(0.0, p - 0.85) ** 2 + 0.25 * max(0.0, 0.68 - p) ** 2
+
+
+def _halton_wide_samples(n: int, allow_backward: bool, rng: np.random.Generator) -> list[np.ndarray]:
+    """Low-discrepancy samples over the action space (normalized [-1, 1]^3)."""
+    from scipy.stats import qmc
+
+    u = qmc.Halton(d=3, scramble=True, seed=rng).random(n)
+    pos = 2.0 * u[:, 0] - 1.0
+    ang = (2.0 * u[:, 1] - 1.0) if allow_backward else ((2.0 + 176.0 * u[:, 1]) / 180.0)
+    pwr = 2.0 * u[:, 2] - 1.0
+    return [np.array([a, b, c], dtype=np.float32) for a, b, c in zip(pos, ang, pwr)]
+
+
 def _after_chunk(payload: tuple) -> list[tuple]:
     """Simulate (action, noise) pairs; return (score, own_potted, foul, turn_continues, board_after)."""
     cfg, board, items, reward_cfg, opp_penalty = payload
+    coin_sigma = float(getattr(cfg, "coin_noise", 0.0))
+    jitter_rng = np.random.default_rng(1337) if coin_sigma > 0.0 else None
+    jitter_cache: dict[tuple[float, float, float], Board] = {}
     out = []
     for act, (nb, na, npw) in items:
+        if jitter_rng is not None and (nb != 0.0 or na != 0.0 or npw != 0.0):
+            nkey = (float(nb), float(na), float(npw))
+            bd_use = jitter_cache.get(nkey)
+            if bd_use is None:
+                bd_use = _jitter_board(board, coin_sigma, jitter_rng)
+                jitter_cache[nkey] = bd_use
+        else:
+            bd_use = board
         b, a, p = decode_action(act, cfg)
-        s, k, f, after, cont = simulate_full(cfg, board, float(np.clip(b + nb, 0.0, 1.0)), a + na,
-                                             float(np.clip(p + npw, 0.1, 1.0)), reward_cfg, opp_penalty)
-        out.append((s - 0.5 * max(0.0, p - 0.65) ** 2, k, f, cont,
+        s, k, f, after, cont = simulate_full(
+            cfg, bd_use, float(np.clip(b + nb, 0.0, 1.0)), a + na,
+            float(np.clip(p + npw, 0.1, 1.0)), reward_cfg, opp_penalty,
+        )
+        out.append((s - _power_penalty(p), k, f, cont,
                     (after.own, after.opp, after.queen, after.must_cover)))
+    return out
+
+
+def _quick_value_worker(payload: tuple) -> list[float]:
+    """Evaluate lookahead next-shot values for a batch of boards using physics rollouts."""
+    cfg, boards, reward_cfg, opp_penalty, k_samples, seed_base = payload
+    rng = np.random.default_rng(seed_base)
+    out: list[float] = []
+    for bd in boards:
+        if not bd.own and bd.queen is None:
+            out.append(0.0)
+            continue
+        obs = encode_board_state(cfg, None, bd.queen, bd.own, bd.must_cover)
+        base_act, _ = compute_prior_and_features(obs, cfg, blocker_pucks=list(bd.opp) or None)
+        acts = [np.asarray(base_act, dtype=np.float32)]
+        n_wide = k_samples // 2
+        n_prior = max(0, k_samples - 1 - n_wide)
+        for _ in range(n_prior):
+            d = np.clip(rng.normal(0.0, 0.30, size=3), -0.999, 0.999).astype(np.float32)
+            acts.append(combine_with_residual(base_act, d))
+        if n_wide > 0:
+            acts.extend(_halton_wide_samples(n_wide, allow_backward=False, rng=rng))
+        acts = [snap_striker(cfg, bd, a) for a in acts]
+        res = _eval_chunk((cfg, bd, acts, [(0.0, 0.0, 0.0)], reward_cfg, opp_penalty))
+        if k_samples <= 16 or not (cfg.exec_noise_pos or cfg.exec_noise_angle or cfg.exec_noise_power):
+            out.append(float(max(r[0] for r in res)))
+            continue
+        top_idx = sorted(range(len(res)), key=lambda idx: res[idx][0], reverse=True)[:2]
+        v_noises = [(0.0, 0.0, 0.0)] + [
+            tuple(float(rng.normal(0.0, s)) for s in cfg.exec_noise) for _ in range(2)
+        ]
+        v_res = _eval_chunk((cfg, bd, [acts[idx] for idx in top_idx], v_noises, reward_cfg, opp_penalty))
+        out.append(float(max(r[0] for r in v_res)))
     return out
 
 
@@ -279,7 +342,7 @@ def _eval_chunk(payload: tuple) -> list[tuple[float, float, float]]:
                 reward_cfg,
                 opp_penalty,
             )
-            scores.append(s - 0.5 * max(0.0, p - 0.65) ** 2)
+            scores.append(s - _power_penalty(p))
             pockets.append(k)
             fouls.append(1.0 if f else 0.0)
             # Only reward continuation when an own coin was pocketed (prevents chasing uncovered-queen fouls)
@@ -511,16 +574,31 @@ class ShotPlanner:
                 res[i + j * n_w] = r
         return res
 
-    def _board_values(self, boards: list[Board]) -> list[float]:
-        """Expected points for the side to shoot on each board (its whole turn)."""
+    def _quick_values_batch(self, boards: list[Board], n_samples: int | None = None) -> list[float]:
+        """Compute physics-simulated lookahead board values in parallel across workers."""
         if not boards:
             return []
-        if self.net is not None:
-            v = self.net.values([(b.own, b.opp, b.queen, b.must_cover) for b in boards])
-            return [float(np.clip(x, -10.0, 20.0)) for x in v]
-        return [self._quick_value(b) for b in boards]
+        k = self.lookahead_samples if n_samples is None else max(8, int(n_samples))
+        seed_base = int(self.rng.integers(0, 2**31 - 1))
+        if self._pool is None or len(boards) == 1:
+            return _quick_value_worker((self.cfg, boards, self.reward_cfg, self.opp_penalty, k, seed_base))
+        n_w = min(self.workers, len(boards))
+        chunks = [boards[i::n_w] for i in range(n_w)]
+        futs = [
+            self._pool.submit(_quick_value_worker, (self.cfg, ch, self.reward_cfg, self.opp_penalty, k, seed_base + i))
+            for i, ch in enumerate(chunks)
+        ]
+        res: list[float] = [0.0] * len(boards)
+        for i, f in enumerate(futs):
+            for j, v in enumerate(f.result()):
+                res[i + j * n_w] = float(v)
+        return res
 
-    def _outcome_values(self, outcomes: list[tuple]) -> list[float]:
+    def _board_values(self, boards: list[Board], n_samples: int | None = None) -> list[float]:
+        """Expected points for the side to shoot on each board using real physics lookahead."""
+        return self._quick_values_batch(boards, n_samples=n_samples)
+
+    def _outcome_values(self, outcomes: list[tuple], n_samples: int | None = None) -> list[float]:
         """Per simulated outcome: points + (continue ? gamma * my value : -w * opponent's value)."""
         my_b, my_i, op_b, op_i = [], [], [], []
         for i, (s, k, f, cont, a) in enumerate(outcomes):
@@ -533,88 +611,105 @@ class ShotPlanner:
             else:
                 op_b.append(rotate_board(end_turn(self.cfg, after, bool(f))))
                 op_i.append(i)
+        vals_all = self._board_values(my_b + op_b, n_samples=n_samples)
         tot = [float(o[0]) for o in outcomes]
-        for i, v in zip(my_i, self._board_values(my_b)):
+        for i, v in zip(my_i, vals_all[: len(my_b)]):
             tot[i] += self.gamma * v
-        for i, v in zip(op_i, self._board_values(op_b)):
+        for i, v in zip(op_i, vals_all[len(my_b) :]):
             tot[i] -= self.opp_denial_weight * v
         return tot
 
     def _strategy_v2(self, board: Board, acts: list[np.ndarray], screen: list[float],
-                     top: list[int], scores: np.ndarray) -> tuple[int, dict]:
-        """Pick the shot with the best expected (points now + value of what it leaves)."""
-        # opening rack: always a real break (hard shot into the rack); strategy picks WHICH break
+                     top: list[int], scores: np.ndarray,
+                     robust: list[tuple[float, float, float]] | None = None,
+                     cached_outs: dict[int, list[tuple]] | None = None) -> tuple[int, dict]:
+        """Pick the shot with best expected points + physics-simulated future board value."""
         is_break = self._is_packed_rack(board)
         hard = (lambda i: float(decode_action(acts[i], self.cfg)[2]) >= 0.8) if is_break else (lambda i: True)  # noqa: E731
-        pot_pool = [top[int(i)] for i in np.argsort(scores)[::-1] if hard(top[int(i)])][: self.strategy_pot_pool]
+        order_top = [int(i) for i in np.argsort(scores)[::-1] if hard(top[int(i)])]
+        pot_pool = [top[i] for i in order_top][: self.strategy_pot_pool]
         if not pot_pool:
             pot_pool = [top[int(np.argmax(scores))]]
         pool = list(pot_pool)
-        # safety candidates: shots that don't foul in the noiseless sim, judged by what they leave
-        sc = np.asarray(screen)
-        ok = [int(i) for i in np.argsort(sc)[::-1] if sc[i] > self.reward_cfg.striker_foul / 2 and int(i) not in pool and hard(int(i))]
-        if len(ok) > self.strategy_safety_screen:
-            head = ok[: self.strategy_safety_screen // 2]
-            rest = ok[self.strategy_safety_screen // 2:]
-            pick = self.rng.choice(len(rest), self.strategy_safety_screen - len(head), replace=False)
-            ok = head + [rest[int(j)] for j in pick]
-        det = (0.0, 0.0, 0.0)
-        if ok:
-            sv = self._outcome_values(self._afters(board, [(acts[i], det) for i in ok]))
-            for j in np.argsort(sv)[::-1][: self.strategy_safety_pool]:
-                pool.append(ok[int(j)])
+
+        # Screen safety / defensive break shots only on break racks or when no strong pot exists.
+        best_pot_exp = max((float(robust[i][1]) for i in order_top[: len(pot_pool)]), default=0.0) if robust else 0.0
+        if is_break or best_pot_exp < 0.75:
+            sc = np.asarray(screen)
+            ok = [int(i) for i in np.argsort(sc)[::-1]
+                  if sc[i] > self.reward_cfg.striker_foul / 2 and int(i) not in pool and hard(int(i))]
+            n_safe_check = min(16, max(4, self.strategy_safety_screen // 3))
+            if len(ok) > n_safe_check:
+                head = ok[: n_safe_check // 2]
+                rest = ok[n_safe_check // 2 :]
+                pick = self.rng.choice(len(rest), n_safe_check - len(head), replace=False)
+                ok = head + [rest[int(j)] for j in pick]
+            if ok:
+                sv = self._outcome_values(self._afters(board, [(acts[i], (0.0, 0.0, 0.0)) for i in ok]), n_samples=24)
+                for j in np.argsort(sv)[::-1][: min(4, self.strategy_safety_pool)]:
+                    pool.append(ok[int(j)])
         pool = list(dict.fromkeys(pool))
-        # judge the pool over noisy executions (first rollout noiseless)
-        R = max(1, self.strategy_rollouts)
-        noises = [det] + [tuple(float(self.rng.normal(0.0, s)) for s in self.cfg.exec_noise) for _ in range(R - 1)]
-        outs = self._afters(board, [(acts[i], n) for i in pool for n in noises])
-        vals = self._outcome_values(outs)
+
+        # Reuse Stage 3's 16-rollout after-states for pot_pool; roll noises only for extra safeties.
+        need_sim = [i for i in pool if not cached_outs or i not in cached_outs]
+        extra_map: dict[int, list[tuple]] = {}
+        if need_sim:
+            det = (0.0, 0.0, 0.0)
+            R = max(1, self.strategy_rollouts)
+            noises = [det] + [tuple(float(self.rng.normal(0.0, s)) for s in self.cfg.exec_noise) for _ in range(R - 1)]
+            outs = self._afters(board, [(acts[i], n) for i in need_sim for n in noises])
+            for k, i in enumerate(need_sim):
+                extra_map[i] = outs[k * R : (k + 1) * R]
+
+        rep_boards: list[Board] = []
+        cand_specs: list[tuple[int, list, float, float, int | None, int | None]] = []
+        for i in pool:
+            o = cached_outs[i] if (cached_outs and i in cached_outs) else extra_map[i]
+            pts = float(np.mean([x[0] for x in o]))
+            p_cont = float(np.mean([x[3] for x in o]))
+            my_idx: int | None = None
+            op_idx: int | None = None
+            for x in o:
+                after = Board(*x[4])
+                if x[3]:
+                    if my_idx is None and (after.own or after.queen is not None):
+                        my_idx = len(rep_boards)
+                        rep_boards.append(after)
+                elif op_idx is None and (after.own or after.opp or after.queen is not None):
+                    op_idx = len(rep_boards)
+                    rep_boards.append(rotate_board(end_turn(self.cfg, after, bool(x[2]))))
+                if my_idx is not None and op_idx is not None:
+                    break
+            cand_specs.append((i, o, pts, p_cont, my_idx, op_idx))
+
+        lk_samples = min(64, self.lookahead_samples)
+        rep_vals = self._quick_values_batch(rep_boards, n_samples=lk_samples)
         best, best_v, info = pool[0], -1e9, {}
-        for k, i in enumerate(pool):
-            o = outs[k * R:(k + 1) * R]
-            v = float(np.mean(vals[k * R:(k + 1) * R]))
+        for i, o, pts, p_cont, my_idx, op_idx in cand_specs:
+            v_my = rep_vals[my_idx] if my_idx is not None else 0.0
+            v_opp = rep_vals[op_idx] if op_idx is not None else 0.0
+            v = pts + self.gamma * p_cont * v_my - self.opp_denial_weight * (1.0 - p_cont) * v_opp
             if v > best_v:
                 best, best_v = i, v
-                info = {"value": v, "points": float(np.mean([x[0] for x in o])),
-                        "pots": float(np.mean([x[1] for x in o])), "fouls": float(np.mean([x[2] for x in o])),
-                        "keeps_turn": float(np.mean([x[3] for x in o])), "safety": i not in pot_pool}
+                info = {
+                    "value": v,
+                    "points": pts,
+                    "pots": float(np.mean([x[1] for x in o])),
+                    "fouls": float(np.mean([x[2] for x in o])),
+                    "keeps_turn": p_cont,
+                    "my_next_value": v_my,
+                    "opp_next_value": v_opp,
+                    "safety": i not in pot_pool,
+                }
         return best, info
 
     def _quick_value(self, board: Board) -> float:
-        """Lookahead board value: quick noiseless search from `board`'s shooter side.
-
-        Returns the best expected score this side can get on its next shot
-        (prior shot + perturbations + wide samples, one noiseless sim each).
-        """
-        if not board.own and board.queen is None:
-            return 0.0                                   # board is cleared: no shot left
-        k = self.lookahead_samples
-        obs = encode_board_state(self.cfg, None, board.queen, board.own, board.must_cover)
-        base_act, _ = compute_prior_and_features(obs, self.cfg, blocker_pucks=list(board.opp) or None)
-        acts = [np.asarray(base_act, dtype=np.float32)]
-        n_wide = k // 2
-        n_prior = max(0, k - 1 - n_wide)
-        for _ in range(n_prior):
-            d = np.clip(self.rng.normal(0.0, 0.30, size=3), -0.999, 0.999).astype(np.float32)
-            acts.append(combine_with_residual(base_act, d))
-        if n_wide > 0:
-            acts += self._wide_samples(n_wide)
-        acts = [snap_striker(self.cfg, board, a) for a in acts]
-        res = self._evaluate(board, acts, [(0.0, 0.0, 0.0)])
-        return float(max(r[0] for r in res))
+        """Lookahead board value: quick noiseless search from `board`'s shooter side."""
+        return self._quick_values_batch([board], n_samples=self.lookahead_samples)[0]
 
     def _wide_samples(self, n: int) -> list[np.ndarray]:
         """Low-discrepancy samples over the whole action space (normalized [-1, 1]^3)."""
-        from scipy.stats import qmc
-
-        u = qmc.Halton(d=3, scramble=True, seed=self.rng).random(n)
-        pos = 2.0 * u[:, 0] - 1.0
-        if self.allow_backward:
-            ang = 2.0 * u[:, 1] - 1.0
-        else:  # forward half-plane, 2..178 deg
-            ang = (2.0 + 176.0 * u[:, 1]) / 180.0
-        pwr = 2.0 * u[:, 2] - 1.0
-        return [np.array([a, b, c], dtype=np.float32) for a, b, c in zip(pos, ang, pwr)]
+        return _halton_wide_samples(n, self.allow_backward, self.rng)
 
     def _perturb(self, act: np.ndarray, sigma: tuple[float, float, float]) -> np.ndarray:
         out = act + self.rng.normal(0.0, 1.0, size=3) * np.asarray(sigma)
@@ -662,12 +757,43 @@ class ShotPlanner:
             srcs += new_src
             screen += [r[0] for r in self._evaluate(board, new, det)]
 
+        # 2b. Probe boosted powers along the top aim lines so crisp shots aren't left soft
+        boost_acts, boost_srcs = [], []
+        for e in _ranked_screen(min(8, self.n_elite)):
+            b_e, a_e, p_e = decode_action(acts[e], self.cfg)
+            if p_e >= 0.75:
+                continue
+            base_src = srcs[e].split("+")[0]
+            for dp in (0.12, 0.24):
+                pb = min(0.90, float(p_e) + dp)
+                boost_acts.append(snap_striker(self.cfg, board, encode_action(b_e, a_e, pb)))
+                boost_srcs.append(base_src + "+boost")
+        if boost_acts:
+            acts += boost_acts
+            srcs += boost_srcs
+            screen += [r[0] for r in self._evaluate(board, boost_acts, det)]
+
         # 3. robust re-test of the top shots (plus the plain prior shot, for comparison) with execution noise
         top = [0] + _ranked_screen(self.n_final, exclude=0)
         noises = det + [
             tuple(float(self.rng.normal(0.0, s)) for s in self.cfg.exec_noise) for _ in range(self.n_rollouts - 1)
         ]
-        robust = self._evaluate(board, [acts[i] for i in top], noises, use_value=True)
+        cached_outs: dict[int, list[tuple]] | None = None
+        if self.lookahead_k > 0 and self.strategy == "v2":
+            R3 = len(noises)
+            all_outs = self._afters(board, [(acts[i], n) for i in top for n in noises])
+            cached_outs = {}
+            robust = []
+            for k_idx, act_i in enumerate(top):
+                o = all_outs[k_idx * R3 : (k_idx + 1) * R3]
+                cached_outs[act_i] = o
+                robust.append((
+                    float(np.mean([x[0] for x in o])),
+                    float(np.mean([x[1] for x in o])),
+                    float(np.mean([1.0 if x[2] else 0.0 for x in o])),
+                ))
+        else:
+            robust = self._evaluate(board, [acts[i] for i in top], noises, use_value=False)
         scores = np.array([r[0] for r in robust])
         scores[0] += 1e-3  # tie -> prefer the simple geometric shot
         if packed_break:
@@ -719,8 +845,8 @@ class ShotPlanner:
                     "expected_score": float(v2_info["points"]),
                     "expected_pocketed": float(v2_info["pots"]),
                     "foul_prob": float(v2_info["fouls"]),
-                    "my_next_value": float(v2_info["value"]),
-                    "opp_next_value": 0.0,
+                    "my_next_value": float(v2_info.get("my_next_value", v2_info["value"])),
+                    "opp_next_value": float(v2_info.get("opp_next_value", 0.0)),
                     "keeps_turn": bool(v2_info["keeps_turn"] >= 0.5),
                     "lookahead_total": float(v2_info["value"]),
                     "selected": True,
@@ -747,7 +873,7 @@ class ShotPlanner:
             }
 
         if self.lookahead_k > 0 and self.strategy == "v2":
-            i_best, info = self._strategy_v2(board, acts, screen, top, scores)
+            i_best, info = self._strategy_v2(board, acts, screen, top, scores, robust=robust, cached_outs=cached_outs)
             best_act = np.asarray(acts[i_best], dtype=np.float32)
             order = np.argsort(scores)[::-1][:6]
             alternatives = [(np.asarray(acts[top[i]], dtype=np.float32), float(robust[i][0])) for i in order]
@@ -756,7 +882,8 @@ class ShotPlanner:
                 foul_prob=info["fouls"], prior_score=float(robust[0][0]),
                 source=srcs[i_best] + ("+safety" if info["safety"] else ""), n_candidates=len(acts),
                 seconds=time.monotonic() - t0, shot_type=classify_shot(self.cfg, board, best_act),
-                alternatives=alternatives, my_next_value=info["value"], opp_next_value=0.0,
+                alternatives=alternatives, my_next_value=float(info.get("my_next_value", 0.0)),
+                opp_next_value=float(info.get("opp_next_value", 0.0)),
                 keeps_turn=info["keeps_turn"] >= 0.5,
                 diagnostics=_build_diag(i_best, v2_info=info),
             )

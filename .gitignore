@@ -23,6 +23,9 @@ data/recordings/
 data/failed_recordings/
 data/phone_frames/
 data/vision_real/
+data/vision2/
+data/game_assets/
+data/emu_captures/
 data/video/
 data/ab_results/
 data/last_shot.png
@@ -32,5 +35,6 @@ data/*.jpg
 data/*.jpeg
 data/*.mp4
 data/*.avi
+*.apk
 *.tmp
 *.bak

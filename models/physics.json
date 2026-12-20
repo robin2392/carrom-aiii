@@ -1,14 +1,14 @@
 {
   "board_size": 1.0,
-  "coin_radius": 0.027,
-  "striker_radius": 0.036,
+  "coin_radius": 0.025811,
+  "striker_radius": 0.034459,
   "coin_mass": 5.5,
   "striker_mass": 10.827458778911648,
   "pocket_radius": 0.044353939825121355,
-  "pocket_inset": 0.055,
-  "baseline_x_min": 0.2311,
-  "baseline_x_max": 0.7689,
-  "baseline_y": 0.159,
+  "pocket_inset": 0.047568,
+  "baseline_x_min": 0.226351,
+  "baseline_x_max": 0.773649,
+  "baseline_y": 0.157432,
   "dt": 0.008333333333333333,
   "coin_restitution": 0.8945557820868381,
   "wall_restitution": 0.771655464305298,
@@ -24,8 +24,8 @@
   "angle_bias_rad": 0.0,
   "touch_offset_x": 2.46,
   "touch_offset_y": -1.81,
-  "exec_noise_pos": 0.010,
-  "exec_noise_angle": 0.026,
-  "exec_noise_power": 0.075,
-  "coin_noise": 0.0040
+  "exec_noise_pos": 0.004,
+  "exec_noise_angle": 0.006,
+  "exec_noise_power": 0.02,
+  "coin_noise": 0.004
 }

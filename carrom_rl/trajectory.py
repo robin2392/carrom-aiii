@@ -83,7 +83,9 @@ class ShotRecorder:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
-    def stop_and_save(self, meta: dict) -> tuple[str, float]:
+    def stop_and_save(
+        self, meta: dict, on_written: Callable[[str], None] | None = None
+    ) -> tuple[str, float]:
         """Stop recording and write frames + meta in the background. Returns (traj_id, fps)."""
         self._stop.set()
         if self._thread is not None:
@@ -103,6 +105,8 @@ class ShotRecorder:
                 (d / f"{k:03d}.jpg").write_bytes(data)
             meta["t"] = [round(t - frames[0][0], 4) for t, _ in frames] if frames else []
             (d / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            if on_written is not None:
+                on_written(traj_id)
 
         w = threading.Thread(target=_write, daemon=False)
         w.start()

@@ -109,9 +109,10 @@ TABLES: dict[str, GameTable] = {
 }
 DEFAULT_TABLE = "delhi_lounge"
 
-# swipe power -> game power p (fitted 2026-12-15 on 30 clean ADB striker clips; NOT from the game code)
-POWER_OFFSET = -0.011
-POWER_SCALE = 0.954
+# swipe power -> game power p (fitted 2026-12-20 on 134 live phone shots across 6 runs with
+# models/physics.json min_pull=0.055 / drag_radius=0.221; matches clipped trajectory fits too)
+POWER_OFFSET = -0.045
+POWER_SCALE = 0.970
 
 # pocket rule:
 #   "hole":   (MEASURED, default) a disc falls once it is entirely inside the pocket circle: centre within

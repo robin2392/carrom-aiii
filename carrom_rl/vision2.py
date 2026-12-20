@@ -16,14 +16,20 @@ import cv2
 import numpy as np
 
 from carrom_rl import v2_data
-from carrom_rl.config import AndroidLayout, BoardConfig
+from carrom_rl.config import AndroidLayout, BoardConfig, load_board_config
 from carrom_rl.v2_model import decode
 from carrom_rl.vision import (CLASSES, DetectionResult, VisionDetector, is_board_obscured,
-                              read_slider_state)
+                              ort_session_options, read_slider_state)
 
 MODEL = Path(__file__).resolve().parent.parent / "models" / "vision_v2.onnx"
 GAME_SCALE = 74.0          # game units per canonical board width
-POCKET_SPAN = 2 * 33.1     # game units between pocket centres
+POCKET_SPAN = 2 * 33.1     # legacy default (delhi_lounge); active span uses _table_pocket_xy()
+
+
+def _table_pocket_xy() -> float:
+    from carrom_rl.game_physics import TABLES, engine_settings
+
+    return float(TABLES[engine_settings()["game_table"]].pocket_xy)
 # HUD coin icon centres as fractions of the screen (measured on a 1080x2400 phone; emulator agrees)
 HUD_LEFT = (118.5 / 1080, 361.5 / 2400)
 HUD_RIGHT = (959.5 / 1080, 358.5 / 2400)
@@ -139,14 +145,15 @@ class VisionV2Detector:
             raise ValueError(f"hud_mode must be 'auto' or 'legacy', got {hud_mode!r}")
         import onnxruntime as ort
 
-        so = ort.SessionOptions()
-        so.log_severity_level = 3
-        self.sess = ort.InferenceSession(str(model_path), so, providers=["CPUExecutionProvider"])
+        self.sess = ort.InferenceSession(
+            str(model_path), ort_session_options(), providers=["CPUExecutionProvider"]
+        )
         self.thr = thr
         # only one queen exists, so a weak queen peak is still trusted (a glowing "pot the red"
         # queen scored 0.2 with the first model)
         self.queen_thr = queen_thr
         self.hud_mode = hud_mode
+        self._cfg = load_board_config()
         self.geom: tuple[float, float, float] | None = None  # (cx, cy, px_per_unit) on screen
         self.last_dets: list[dict] = []
         self._weak_strikers: list[dict] = []
@@ -255,7 +262,7 @@ class VisionV2Detector:
         return dets, m
 
     @staticmethod
-    def _geom_from_pockets(dets: list[dict]) -> tuple[float, float, float] | None:
+    def _geom_from_pockets(dets: list[dict], pocket_span: float | None = None) -> tuple[float, float, float] | None:
         pk = sorted([d for d in dets if d["cls"] == "pocket"], key=lambda d: -d["score"])[:4]
         if len(pk) < 4:
             return None
@@ -266,7 +273,8 @@ class VisionV2Detector:
         if len(left) != 2 or len(top) != 2:
             return None
         span = 0.5 * ((right[:, 0].mean() - left[:, 0].mean()) + (bot[:, 1].mean() - top[:, 1].mean()))
-        return float(cx), float(cy), float(span / POCKET_SPAN)
+        target_span = float(2.0 * _table_pocket_xy()) if pocket_span is None else float(pocket_span)
+        return float(cx), float(cy), float(span / target_span)
 
     def to_screen(self, x: float, y: float, layout: AndroidLayout) -> tuple[float, float]:
         """Canonical -> screen pixels in THIS detector's frame (pocket-derived geometry).
@@ -329,7 +337,7 @@ class VisionV2Detector:
             slider_want_y = 0.5 - 25.35 / GAME_SCALE if slider_player == 0 else 0.5 + 25.35 / GAME_SCALE
             knob_px = bot_kx if slider_player == 0 else top_kx
             if knob_px is not None:
-                slider_exp_x = BoardConfig().baseline_x_from_pos(layout.pos_from_slider_x(knob_px))
+                slider_exp_x = self._cfg.baseline_x_from_pos(layout.pos_from_slider_x(knob_px))
         if strikers:
             if slider_player is not None and slider_want_y is not None:
                 on_line = [d for d in strikers if abs(canon(d)[1] - slider_want_y) < 0.03]

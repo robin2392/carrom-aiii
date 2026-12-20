@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 import json
 import math
-import time
-from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+import time
+from typing import Any, Callable
 
 import cv2
 import numpy as np
 
 from .config import AndroidLayout, BoardConfig, RewardConfig
-from .game_physics import DEFAULT_TABLE, GAME_SCALE, TABLES, V_GAME_PER_CANON, GamePhysicsWorld
+from .game_physics import GAME_SCALE, TABLES, V_GAME_PER_CANON, GamePhysicsWorld, engine_settings
 from .planner import Board, PlanResult, _build_world, classify_shot, simulate_full
 from .state_encoder import decode_action
 
@@ -434,8 +435,27 @@ class RunDiagnostics:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.shots_summary: list[dict[str, Any]] = []
         self._pending: dict[int, dict[str, Any]] = {}
+        self._io_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="diag-io")
+        self._io_futures: list[Any] = []
         if metadata is not None:
             _write_json(self.run_dir / "run_meta.json", metadata)
+
+    def submit_io(self, fn: Callable[..., Any], *args: Any) -> None:
+        """Run non-critical diagnostic file encoding/writes on the sequential background I/O worker."""
+        self._io_futures = [f for f in self._io_futures if not f.done()]
+        self._io_futures.append(self._io_pool.submit(fn, *args))
+
+    def flush(self) -> None:
+        for fut in list(self._io_futures):
+            try:
+                fut.result(timeout=15.0)
+            except Exception:
+                pass
+        self._io_futures.clear()
+
+    def close(self) -> None:
+        self.flush()
+        self._io_pool.shutdown(wait=True)
 
     def record_pre_shot(
         self,
@@ -460,8 +480,6 @@ class RunDiagnostics:
         cand_path = self.run_dir / f"{prefix}_candidates.json"
         traj_path = self.run_dir / f"{prefix}_trajectory.json"
 
-        cv2.imwrite(str(pre_path), pre_frame)
-
         traj_data = extract_predicted_trajectory(
             cfg,
             board,
@@ -470,14 +488,11 @@ class RunDiagnostics:
             float(canon_action[2]),
             opp_penalty=opp_penalty,
         )
-        _write_json(traj_path, traj_data)
-
         det_vis = render_diagnostic_frame(
             pre_frame, layout, pre_det, detector, board, plan, screen_action, player, cfg, traj_data=traj_data
         )
-        cv2.imwrite(str(det_path), det_vis)
-
         vis_diag = getattr(detector, "last_diag", None)
+        active_t = TABLES[engine_settings()["game_table"]]
         board_json = {
             "timestamp": ts_iso,
             "shot_num": int(shot_num),
@@ -497,10 +512,10 @@ class RunDiagnostics:
                 "pocket_inset": cfg.pocket_inset,
                 "pocket_centers": cfg.pocket_centers,
                 "table_game_scale": GAME_SCALE,
-                "table_standard_pockets_game": TABLES[DEFAULT_TABLE].pockets,
+                "table_standard_pockets_game": active_t.pockets,
                 "table_standard_pockets_canon": [
                     [round(px / GAME_SCALE + 0.5, 5), round(py / GAME_SCALE + 0.5, 5)]
-                    for px, py in TABLES[DEFAULT_TABLE].pockets
+                    for px, py in active_t.pockets
                 ],
             },
             "vision_detections": vis_diag,
@@ -510,12 +525,19 @@ class RunDiagnostics:
                 "queen": board.queen,
             },
         }
-        _write_json(board_path, board_json)
+        pre_copy = pre_frame.copy()
 
-        cand_json = _expand_candidates(cfg, board, plan, opp_penalty=opp_penalty)
-        cand_json["shot_num"] = int(shot_num)
-        cand_json["timestamp"] = ts_iso
-        _write_json(cand_path, cand_json)
+        def _flush_pre() -> None:
+            cv2.imwrite(str(pre_path), pre_copy)
+            cv2.imwrite(str(det_path), det_vis)
+            _write_json(traj_path, traj_data)
+            _write_json(board_path, board_json)
+            cand_json = _expand_candidates(cfg, board, plan, opp_penalty=opp_penalty)
+            cand_json["shot_num"] = int(shot_num)
+            cand_json["timestamp"] = ts_iso
+            _write_json(cand_path, cand_json)
+
+        self.submit_io(_flush_pre)
 
         self._pending[shot_num] = {
             "timestamp": ts_iso,
@@ -560,7 +582,7 @@ class RunDiagnostics:
         post_path = self.run_dir / f"{prefix}_post.png"
         comp_path = self.run_dir / f"{prefix}_comparison.json"
 
-        cv2.imwrite(str(post_path), post_frame)
+        post_copy = post_frame.copy()
         exec_payload = {
             "shot_num": int(shot_num),
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -585,9 +607,13 @@ class RunDiagnostics:
                 "angle_deg": math.degrees(sa[1]),
                 "power": sa[2],
             }
-        _write_json(exec_path, exec_payload)
 
         if pending is None:
+            def _flush_exec_only() -> None:
+                cv2.imwrite(str(post_path), post_copy)
+                _write_json(exec_path, exec_payload)
+
+            self.submit_io(_flush_exec_only)
             return
 
         board: Board = pending["board"]
@@ -659,8 +685,6 @@ class RunDiagnostics:
                 "post_opp_count": len(post_opp),
             },
         }
-        _write_json(comp_path, comp_payload)
-
         self.shots_summary.append(
             {
                 "shot_num": int(shot_num),
@@ -677,20 +701,29 @@ class RunDiagnostics:
                 "skipped": bool(skipped),
             }
         )
-        self._write_run_report()
+        summary_snap = list(self.shots_summary)
 
-    def _write_run_report(self) -> None:
+        def _flush_post() -> None:
+            cv2.imwrite(str(post_path), post_copy)
+            _write_json(exec_path, exec_payload)
+            _write_json(comp_path, comp_payload)
+            self._write_run_report(summary_snap)
+
+        self.submit_io(_flush_post)
+
+    def _write_run_report(self, shots_summary: list[dict[str, Any]] | None = None) -> None:
+        rows = self.shots_summary if shots_summary is None else shots_summary
         lines = [
             f"# Carrom AI Diagnostic Run Report (`{self.run_id}`)",
             "",
-            f"- Total shots logged: {len(self.shots_summary)}",
-            f"- Sim OK count: {sum(1 for s in self.shots_summary if s['sim_match'])} / {len(self.shots_summary)}",
-            f"- Fouls logged: {sum(1 for s in self.shots_summary if s['foul'])}",
+            f"- Total shots logged: {len(rows)}",
+            f"- Sim OK count: {sum(1 for s in rows if s['sim_match'])} / {len(rows)}",
+            f"- Fouls logged: {sum(1 for s in rows if s['foul'])}",
             "",
             "| Shot | Type | Source | Cand | Exp Pots (MC) | Noiseless Pots | Actual Pots | Foul | Sim | Category | Artifacts |",
             "|---:|---|---|---:|---:|---:|---:|:---:|:---:|---|---|",
         ]
-        for s in self.shots_summary:
+        for s in rows:
             p = f"shot_{s['shot_num']:04d}"
             links = (
                 f"[pre]({p}_pre.png) [det]({p}_det.png) [post]({p}_post.png) "

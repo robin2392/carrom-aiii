@@ -9,6 +9,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Callable, Sequence
 
@@ -289,14 +290,15 @@ def find_scrcpy_exe(explicit_path: str | None = None) -> str | None:
     return None
 
 
-def capture_scrcpy_window(
-    target_w: int,
-    target_h: int,
-    extra_titles: Sequence[str] = (),
-) -> np.ndarray | None:
-    """Capture a visible scrcpy window on Windows (~15 ms/frame instead of ~800 ms ADB screencap)."""
-    if os.name != "nt":
-        return None
+_SCRCPY_LOCK = threading.Lock()
+_WIN32_CAP_API = None
+
+
+def _get_win32_cap_api():
+    """Initialize and cache Win32 ctypes handles once for low-overhead thread-safe scrcpy capture."""
+    global _WIN32_CAP_API
+    if _WIN32_CAP_API is not None:
+        return _WIN32_CAP_API
     import ctypes
     from ctypes import wintypes
 
@@ -329,47 +331,7 @@ def capture_scrcpy_window(
         ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
     ]
     gdi32.GetDIBits.restype = ctypes.c_int
-
-    found_hwnd: list[int] = []
-    exact_titles = {"carromscrcpy", "scrcpy", *(t.strip().lower() for t in extra_titles if t and t.strip())}
     EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-    def _cb(hwnd: int, _lparam: int) -> bool:
-        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
-            return True
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        title = buf.value.strip().lower()
-        cls_buf = ctypes.create_unicode_buffer(128)
-        user32.GetClassNameW(hwnd, cls_buf, 128)
-        cls_name = cls_buf.value.lower()
-        if ("sdl" in cls_name and any(t in title for t in exact_titles)) or title in exact_titles:
-            found_hwnd.append(hwnd)
-            return False
-        return True
-
-    user32.EnumWindows(EnumProc(_cb), 0)
-    if not found_hwnd:
-        return None
-    hwnd = found_hwnd[0]
-    crect, wrect = wintypes.RECT(), wintypes.RECT()
-    if not user32.GetClientRect(hwnd, ctypes.byref(crect)) or not user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
-        return None
-    cw, ch = crect.right - crect.left, crect.bottom - crect.top
-    ww, wh = wrect.right - wrect.left, wrect.bottom - wrect.top
-    if cw < 100 or ch < 100 or ww < cw or wh < ch:
-        return None
-    pt = wintypes.POINT(0, 0)
-    user32.ClientToScreen(hwnd, ctypes.byref(pt))
-    off_x, off_y = max(0, pt.x - wrect.left), max(0, pt.y - wrect.top)
-
-    hdc_src = user32.GetDC(0)
-    hdc_mem = gdi32.CreateCompatibleDC(hdc_src)
-    hbmp = gdi32.CreateCompatibleBitmap(hdc_src, ww, wh)
-    old_obj = gdi32.SelectObject(hdc_mem, hbmp)
 
     class BITMAPINFOHEADER(ctypes.Structure):
         _fields_ = [
@@ -379,22 +341,77 @@ def capture_scrcpy_window(
             ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD),
         ]
 
-    bgr: np.ndarray | None = None
-    if user32.PrintWindow(hwnd, hdc_mem, 2):
-        bmi = BITMAPINFOHEADER()
-        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.biWidth, bmi.biHeight = ww, -wh
-        bmi.biPlanes, bmi.biBitCount, bmi.biCompression = 1, 32, 0
-        buf = np.empty((wh, ww, 4), dtype=np.uint8)
-        gdi32.GetDIBits(hdc_mem, hbmp, 0, wh, buf.ctypes.data_as(ctypes.c_void_p), ctypes.byref(bmi), 0)
-        crop = buf[off_y : off_y + ch, off_x : off_x + cw, :3]
-        if crop.size > 0 and float(crop.mean()) >= 2.0:
-            bgr = crop.copy()
+    _WIN32_CAP_API = (ctypes, wintypes, user32, gdi32, EnumProc, BITMAPINFOHEADER)
+    return _WIN32_CAP_API
 
-    gdi32.SelectObject(hdc_mem, old_obj)
-    gdi32.DeleteObject(hbmp)
-    gdi32.DeleteDC(hdc_mem)
-    user32.ReleaseDC(0, hdc_src)
+
+def capture_scrcpy_window(
+    target_w: int,
+    target_h: int,
+    extra_titles: Sequence[str] = (),
+) -> np.ndarray | None:
+    """Capture a visible scrcpy window on Windows (~15 ms/frame instead of ~800 ms ADB screencap)."""
+    if os.name != "nt":
+        return None
+    ctypes, wintypes, user32, gdi32, EnumProc, BITMAPINFOHEADER = _get_win32_cap_api()
+
+    with _SCRCPY_LOCK:
+        found_hwnd: list[int] = []
+        exact_titles = {"carromscrcpy", "scrcpy", *(t.strip().lower() for t in extra_titles if t and t.strip())}
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip().lower()
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls_buf, 128)
+            cls_name = cls_buf.value.lower()
+            if ("sdl" in cls_name and any(t in title for t in exact_titles)) or title in exact_titles:
+                found_hwnd.append(hwnd)
+                return False
+            return True
+
+        user32.EnumWindows(EnumProc(_cb), 0)
+        if not found_hwnd:
+            return None
+        hwnd = found_hwnd[0]
+        crect, wrect = wintypes.RECT(), wintypes.RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(crect)) or not user32.GetWindowRect(hwnd, ctypes.byref(wrect)):
+            return None
+        cw, ch = crect.right - crect.left, crect.bottom - crect.top
+        ww, wh = wrect.right - wrect.left, wrect.bottom - wrect.top
+        if cw < 100 or ch < 100 or ww < cw or wh < ch:
+            return None
+        pt = wintypes.POINT(0, 0)
+        user32.ClientToScreen(hwnd, ctypes.byref(pt))
+        off_x, off_y = max(0, pt.x - wrect.left), max(0, pt.y - wrect.top)
+
+        hdc_src = user32.GetDC(0)
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_src)
+        hbmp = gdi32.CreateCompatibleBitmap(hdc_src, ww, wh)
+        old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+
+        bgr: np.ndarray | None = None
+        if user32.PrintWindow(hwnd, hdc_mem, 2):
+            bmi = BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.biWidth, bmi.biHeight = ww, -wh
+            bmi.biPlanes, bmi.biBitCount, bmi.biCompression = 1, 32, 0
+            buf = np.empty((wh, ww, 4), dtype=np.uint8)
+            gdi32.GetDIBits(hdc_mem, hbmp, 0, wh, buf.ctypes.data_as(ctypes.c_void_p), ctypes.byref(bmi), 0)
+            crop = buf[off_y : off_y + ch, off_x : off_x + cw, :3]
+            if crop.size > 0 and float(crop.mean()) >= 2.0:
+                bgr = crop.copy()
+
+        gdi32.SelectObject(hdc_mem, old_obj)
+        gdi32.DeleteObject(hbmp)
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(0, hdc_src)
 
     if bgr is None or bgr.size == 0:
         return None
@@ -412,14 +429,14 @@ def _wait_striker_settled(
     max_polls: int = 10,
 ):
     """Wait until the striker stops sliding after a slider drag and return DetectionResult."""
-    time.sleep(0.08 if fast else 0.25)
+    time.sleep(0.05 if fast else 0.25)
     t0 = time.time()
     det = detector.detect_frame(cap_fn(), layout)
     if (time.time() - t0) >= 0.15:
         return det
     prev_x = float(det.striker[0]) if (det.active_player == player and det.striker is not None) else None
     for _ in range(max_polls):
-        time.sleep(0.04)
+        time.sleep(0.03)
         det = detector.detect_frame(cap_fn(), layout)
         if det.active_player != player or det.striker is None:
             continue
@@ -490,7 +507,6 @@ def execute_shot_adb(
         canon_span = max(1e-6, float(cfg.baseline_x_max - cfg.baseline_x_min))
         px_per_canon = slider_span / canon_span
         default_y = float(layout.slider_y if player == 0 else layout.top_slider_y)
-        tol_x = 0.004
         stuck, prev_x = 0, None
 
         for attempt in range(4):
@@ -498,6 +514,8 @@ def execute_shot_adb(
                 break
             cur_x = float(cur_det.striker[0])
             err_x = target_x - cur_x
+            # After moving, swipe target is re-centered on actual_striker anyway; skip tiny <8px nudges
+            tol_x = 0.004 if attempt == 0 else 0.0065
             if abs(err_x) <= tol_x:
                 break
             if prev_x is not None and abs(cur_x - prev_x) < 0.004:

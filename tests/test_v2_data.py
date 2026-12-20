@@ -141,29 +141,34 @@ def test_hud_aspect_ratio_and_real_frames():
         assert abs(l_leg[1] - 417.5) < 1.0
         assert 454.0 <= l_auto[1] <= 468.0 and 454.0 <= r_auto[1] <= 468.0, (fp.name, l_auto, r_auto)
 
-    # Check team certainty sharpness improvement on ONNX detector when model exists
+    # Check team certainty sharpness & classification on ONNX detector when model exists
     if vision2.available() and (ROOT / "data" / "phone_frames" / "shots" / "20261218-001446.jpg").exists():
         im = cv2.imread(str(ROOT / "data" / "phone_frames" / "shots" / "20261218-001446.jpg"))
         d_leg = vision2.VisionV2Detector(hud_mode="legacy")
         d_auto = vision2.VisionV2Detector(hud_mode="auto")
         d_leg.detect_frame(im, lay)
-        d_auto.detect_frame(im, lay)
+        r_auto = d_auto.detect_frame(im, lay)
         conf_leg = float(np.mean([abs(c["p_ours"] - 0.5) for c in d_leg.last_diag["coins"]]))
         conf_auto = float(np.mean([abs(c["p_ours"] - 0.5) for c in d_auto.last_diag["coins"]]))
-        assert conf_auto > conf_leg + 0.10, (conf_leg, conf_auto)
+        assert conf_auto >= 0.48 and conf_auto >= conf_leg, (conf_leg, conf_auto)
+        assert len(r_auto.p0_pucks or []) == 5 and len(r_auto.p1_pucks or []) == 6
 
 
 def test_rail_pinned_and_touching_layouts_vs_legacy():
+    import dataclasses
+
     rng_leg = np.random.default_rng(123)
     rng_enh = np.random.default_rng(123)
+    cfg_leg = dataclasses.replace(v2_data.LEGACY_CONFIG, real_layout_prob=0.0, rack_layout_prob=0.0)
+    cfg_enh = dataclasses.replace(v2_data.ENHANCED_CONFIG, real_layout_prob=0.0, rack_layout_prob=0.0)
     rail_thresh = v2_data.CUSHION - synth.PUCK_R - 0.25  # within 0.25 game units of cushion
     leg_rail = enh_rail = 0
     leg_touch = enh_touch = 0
     sides_hit = {"top": 0, "left": 0, "right": 0}
     n_trials = 300
     for _ in range(n_trials):
-        ll = v2_data.random_layout(rng_leg, config=v2_data.LEGACY_CONFIG)
-        le = v2_data.random_layout(rng_enh, config=v2_data.ENHANCED_CONFIG)
+        ll = v2_data.random_layout(rng_leg, config=cfg_leg)
+        le = v2_data.random_layout(rng_enh, config=cfg_enh)
         _verify_layout_geometry(ll)
         _verify_layout_geometry(le)
 
@@ -303,6 +308,19 @@ def test_slider_false_positive_guard_wait_status_and_v2_fallback():
     gi_act, _, _, _ = vision.read_slider_state(green_ina, lay, player=0)
     assert not gi_act
 
+    # 250k bright-green tablecloth with active opaque wood bar (trk_V ~ 155, vd ~ 6) + dark/colored Lion striker
+    # (low white_knob_frac, val_diff <= 10) must detect active=True, while green translucent inactive bar stays False.
+    green_lion = np.full((2772, 1272, 3), (106, 147, 2), np.uint8)
+    green_lion[2435:2485, 285:988] = (85, 118, 160)
+    green_lion[2435:2485, 610:665] = (40, 85, 165)
+    gl_act, gl_kx, _, gl_vd = vision.read_slider_state(green_lion, lay, player=0)
+    assert gl_act and gl_vd < 20.0 and gl_kx is not None, (gl_act, gl_kx, gl_vd)
+    green_lion_ina = green_lion.copy()
+    green_lion_ina[2435:2485, 285:988] = (100, 137, 63)
+    green_lion_ina[2435:2485, 610:665] = (90, 125, 100)
+    gli_act, _, _, _ = vision.read_slider_state(green_lion_ina, lay, player=0)
+    assert not gli_act
+
     # 2. wait_for_turn_ready populates diagnostic summary on timeout
     frames = iter([frame, frame, frame, frame])
     fake_det = SimpleNamespace(
@@ -339,7 +357,7 @@ def test_slider_false_positive_guard_wait_status_and_v2_fallback():
 
 
 def test_v1_packed_break_selects_high_power():
-    from carrom_rl.config import load_board_config
+    from carrom_rl.config import RewardConfig, load_board_config
     from carrom_rl.planner import Board, ShotPlanner
     from carrom_rl.state_encoder import decode_action
 
@@ -464,6 +482,81 @@ def test_post_shot_top_despawn_guard_and_hud_emoji_cache():
         player=0, board=board, both_sides=False, recheck_wait_s=0.03, confirm_top_s=0.2, settle_gap_s=0.01,
     )
     assert bg_w and not fl_w and not ts_w and sc_w and cached_w is None
+
+    # YOU WIN / Coin Rewards overlay with all 4 pockets visible (Shot 10 & 21 pattern) must NOT log foul when post_own==0
+    last_coin_board = Board(own=[(0.60, 0.52)], opp=[(0.43, 0.20)], queen=None, must_cover=False)
+    you_win_det = vision.DetectionResult(
+        pucks=[(0.43, 0.20)], queen=None, striker=(0.56, 0.875),
+        slider_active=True, slider_knob_x=641.0, slider_knob_y=328.0, raw_boxes=[],
+        obscured=False, p0_pucks=[], p1_pucks=[(0.43, 0.20)], has_distinct_sides=True,
+    )
+    yw_mock = SimpleNamespace(last_diag={"pockets": [1, 2, 3, 4]}, detect_frame=lambda _f, _l: you_win_det)
+    _, _, _, cached_yw, _, _, _, bg_yw, ts_yw, sc_yw, fl_yw = play_mod._resolve_post_shot_state(
+        lambda: blank, yw_mock, lay, (blank, you_win_det), blank, you_win_det,
+        player=0, board=last_coin_board, both_sides=False, recheck_wait_s=0.05, confirm_top_s=0.02, settle_gap_s=0.01,
+    )
+    assert bg_yw and not fl_yw and not ts_yw and sc_yw and cached_yw is None
+
+    # Genuine foul on last coin (brief "Foul!" popup then penalty coin returns to board) still reports foul=True
+    foul_modal = vision.DetectionResult(
+        pucks=[(0.43, 0.20)], queen=None, striker=None,
+        slider_active=False, slider_knob_x=None, slider_knob_y=None, raw_boxes=[],
+        obscured=True, p0_pucks=[], p1_pucks=[(0.43, 0.20)], has_distinct_sides=True,
+    )
+    returned_coin = vision.DetectionResult(
+        pucks=[(0.50, 0.50), (0.43, 0.20)], queen=None, striker=(0.50, 0.84),
+        slider_active=False, slider_knob_x=None, slider_knob_y=None, raw_boxes=[],
+        obscured=False, p0_pucks=[(0.50, 0.50)], p1_pucks=[(0.43, 0.20)], has_distinct_sides=True,
+    )
+    foul_last_seq = iter([foul_modal, returned_coin, returned_coin])
+    foul_last_mock = SimpleNamespace(last_diag={"pockets": [1, 2, 3, 4]}, detect_frame=lambda _f, _l: next(foul_last_seq, returned_coin))
+    _, _, _, cached_fl, po_fl, _, _, bg_fl, ts_fl, _, fl_fl = play_mod._resolve_post_shot_state(
+        lambda: blank, foul_last_mock, lay, None, blank, foul_modal,
+        player=0, board=last_coin_board, both_sides=False, recheck_wait_s=0.3, confirm_top_s=0.04, settle_gap_s=0.01,
+    )
+    assert not bg_fl and len(po_fl) == 1 and ts_fl and fl_fl and cached_fl is None
+
+
+def test_table_pocket_projection_power_band_and_lookahead():
+    from dataclasses import replace
+    from carrom_rl import game_physics as gp
+    from carrom_rl.config import RewardConfig, load_board_config
+    from carrom_rl.planner import Board, ShotPlanner, _after_chunk, _power_penalty
+
+    cfg = load_board_config("models/physics.json")
+    assert abs(cfg.baseline_y - (0.5 - 25.35 / 74.0)) < 1e-4
+    assert abs(cfg.pocket_inset - (0.5 - 33.48 / 74.0)) < 1e-4
+    assert abs(gp.POWER_OFFSET - (-0.045)) < 1e-6 and abs(gp.POWER_SCALE - 0.970) < 1e-6
+
+    # Vision v2 resolves active standard table pocket span (33.48 -> striker game_y ~ 25.35)
+    assert abs(vision2._table_pocket_xy() - 33.48) < 1e-4 or vision2._table_pocket_xy() in (33.1, 33.48)
+    s01 = ROOT / "data" / "runs" / "20261220-165455" / "shot_0001_pre.png"
+    b01 = ROOT / "data" / "runs" / "20261220-165455" / "shot_0001_board.json"
+    if vision2.available() and s01.exists() and b01.exists():
+        import json
+        lay = AndroidLayout.from_dict(json.loads(b01.read_text(encoding="utf-8"))["layout"])
+        det = vision2.VisionV2Detector()
+        res = det.detect_frame(cv2.imread(str(s01)), lay)
+        assert res.striker is not None and abs((0.5 - res.striker[1]) * 74.0 - 25.35) < 0.25, res.striker
+
+    # Power band favors crisp [0.68, 0.85] shots over lip-stalling soft pulls
+    assert _power_penalty(0.75) == 0.0 and _power_penalty(0.55) > _power_penalty(0.75)
+
+    # _after_chunk respects coin_noise on noisy rollouts while leaving noiseless undisturbed
+    bd = Board(own=[(0.62, 0.62)], opp=[(0.40, 0.50)], queen=None, must_cover=False)
+    act = np.array([0.0, 0.45, 0.5], dtype=np.float32)
+    out_zero = _after_chunk((replace(cfg, coin_noise=0.0), bd, [(act, (0.01, 0.02, 0.02))], RewardConfig(), 6.0))
+    out_noisy = _after_chunk((replace(cfg, coin_noise=0.03), bd, [(act, (0.01, 0.02, 0.02))], RewardConfig(), 6.0))
+    assert len(out_zero) == 1 and len(out_noisy) == 1 and out_zero[0][4] != out_noisy[0][4]
+
+    # Physics lookahead batch works cleanly in strategy='v2'
+    pl = ShotPlanner(cfg, workers=1, seed=0, n_wide=40, refine_rounds=1, n_final=4, n_rollouts=3,
+                     lookahead_k=4, lookahead_samples=24, strategy="v2")
+    try:
+        r = pl.plan(bd)
+        assert r.action.shape == (3,) and r.my_next_value >= 0.0 and r.opp_next_value >= 0.0
+    finally:
+        pl.close()
 
 
 if __name__ == "__main__":

@@ -147,6 +147,29 @@ def read_slider_state(
     # Active striker knob pixels (table-color invariant: works on bright green/teal tables where
     # tablecloth brightness >= wooden slider track so val_diff <= 10). Top HUD coins/digits are < 0.6%.
     white_knob_frac = float(((bar_hsv[:, :, 2] >= 195) & (bar_hsv[:, :, 1] <= 90)).mean())
+    # Warm opaque wooden track on cool/bright arenas (e.g. 250k green) with dark/colored strikers
+    # (Lion striker has wk=0.003 and val_diff~6..30, so neither white_knob_frac nor val_diff>60 fires).
+    track_cols = np.where(diff <= max(12.0, 0.5 * knob_diff_max))[0]
+    wood_track_active = False
+    if knob_x is not None and knob_diff_max >= 25.0 and 0 < len(knob_cols) <= 0.35 * len(diff) and len(track_cols):
+        trk_bgr = bar[:, track_cols].astype(np.int16)
+        trk_hsv = bar_hsv[:, track_cols]
+        bg_bgr = bg.astype(np.int16)
+        trk_h = float(np.median(trk_hsv[:, :, 0]))
+        trk_v = float(np.median(trk_hsv[:, :, 2]))
+        bg_h = float(np.median(bg_hsv[:, :, 0]))
+        bg_v = float(np.median(bg_hsv[:, :, 2]))
+        dh = min(abs(trk_h - bg_h), 180.0 - abs(trk_h - bg_h))
+        trk_rmb = float(np.median(trk_bgr[:, :, 2] - trk_bgr[:, :, 0]))
+        bg_rmb = float(np.median(bg_bgr[:, :, 2] - bg_bgr[:, :, 0]))
+        wood_track_active = (
+            (trk_h <= 22.0 or trk_h >= 170.0)
+            and trk_v >= 145.0
+            and trk_v >= bg_v - 5.0
+            and trk_rmb >= 45.0
+            and bg_rmb <= -15.0
+            and dh >= 35.0
+        )
     # Require positive brightness contrast alongside sat_diff so HUD prize coins at top_slider_y
     # cannot falsely trigger active=True against a darker backdrop (val_diff <= 0).
     active = (
@@ -154,6 +177,7 @@ def read_slider_state(
         or (sat_diff > 15.0 and val_diff > 20.0)
         or (val_diff > 70.0 and knob_diff_max >= 55.0)
         or (knob_diff_max >= 50.0 and val_diff > 60.0 and knob_x is not None)
+        or wood_track_active
     )
     return active, knob_x, (float(y) if knob_x is not None else None), val_diff
 
@@ -166,6 +190,18 @@ def is_board_obscured(board_bgr: np.ndarray) -> bool:
         return False
     gray = cv2.cvtColor(center_band, cv2.COLOR_BGR2GRAY)
     return float(np.mean(gray < 45)) > 0.45
+
+
+def ort_session_options(max_threads: int = 8):
+    """Build capped ONNX Runtime options to avoid slow hybrid-core thread oversubscription."""
+    import os
+    import onnxruntime as ort
+
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    so.intra_op_num_threads = min(int(max_threads), os.cpu_count() or 4)
+    so.inter_op_num_threads = 1
+    return so
 
 
 class VisionDetector:
@@ -191,7 +227,9 @@ class VisionDetector:
         try:
             import onnxruntime as ort
 
-            sess = ort.InferenceSession(str(self.model_path), providers=["CPUExecutionProvider"])
+            sess = ort.InferenceSession(
+                str(self.model_path), ort_session_options(), providers=["CPUExecutionProvider"]
+            )
             inp = sess.get_inputs()[0]
             self._ort_session = sess
             self._ort_input_name = inp.name
