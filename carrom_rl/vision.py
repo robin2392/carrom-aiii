@@ -140,18 +140,45 @@ def read_slider_state(
 
     lab = cv2.cvtColor(bar, cv2.COLOR_BGR2LAB).astype(np.float32)
     cols = np.median(lab, axis=0)
-    diff = np.linalg.norm(cols - np.median(cols, axis=0), axis=1)
+    w = len(cols)
+    # 2-pass robust quadratic detrend absorbs end-to-end track vignette shading so dark/colored
+    # knobs (e.g. Lion striker) don't get confused with or pulled off-center by dark rounded ends.
+    if w >= 16:
+        t = np.linspace(-1.0, 1.0, w, dtype=np.float32)
+        X = np.stack([t * t, t, np.ones_like(t)], axis=1)
+        b1, *_ = np.linalg.lstsq(X, cols, rcond=None)
+        d1 = np.linalg.norm(cols - X @ b1, axis=1)
+        inliers = d1 <= float(np.percentile(d1, 65))
+        if inliers.sum() >= 8:
+            b2, *_ = np.linalg.lstsq(X[inliers], cols[inliers], rcond=None)
+            base = X @ b2
+        else:
+            base = np.median(cols, axis=0)
+    else:
+        base = np.median(cols, axis=0)
+    diff = np.linalg.norm(cols - base, axis=1)
+    edge = min(12, w // 12)
+    if edge > 0:
+        diff[:edge] = 0.0
+        diff[-edge:] = 0.0
     knob_diff_max = float(diff.max()) if diff.size else 0.0
-    knob_cols = np.where(diff > max(12.0, 0.5 * knob_diff_max))[0]
+    # Isolate the single striker knob peak (~4% bar width) instead of global median across endcaps.
+    kw = max(9, int(0.032 * layout.screen_w) | 1)
+    sm = np.convolve(diff, np.ones(kw, dtype=np.float32) / kw, mode="same") if w >= kw else diff
+    peak = int(np.argmax(sm)) if sm.size else 0
+    half_w = int(0.038 * layout.screen_w)
+    lo, hi = max(0, peak - half_w), min(w, peak + half_w + 1)
+    knob_cols = lo + np.where(diff[lo:hi] > max(12.0, 0.45 * knob_diff_max))[0]
+    all_knob_cols = np.where(diff > max(12.0, 0.5 * knob_diff_max))[0]
     knob_x = float(x0 + np.median(knob_cols)) if len(knob_cols) else None
     # Active striker knob pixels (table-color invariant: works on bright green/teal tables where
     # tablecloth brightness >= wooden slider track so val_diff <= 10). Top HUD coins/digits are < 0.6%.
     white_knob_frac = float(((bar_hsv[:, :, 2] >= 195) & (bar_hsv[:, :, 1] <= 90)).mean())
     # Warm opaque wooden track on cool/bright arenas (e.g. 250k green) with dark/colored strikers
     # (Lion striker has wk=0.003 and val_diff~6..30, so neither white_knob_frac nor val_diff>60 fires).
-    track_cols = np.where(diff <= max(12.0, 0.5 * knob_diff_max))[0]
+    track_cols = np.where(diff <= max(12.0, 0.45 * knob_diff_max))[0]
     wood_track_active = False
-    if knob_x is not None and knob_diff_max >= 25.0 and 0 < len(knob_cols) <= 0.35 * len(diff) and len(track_cols):
+    if knob_x is not None and knob_diff_max >= 25.0 and 0 < len(all_knob_cols) <= 0.35 * len(diff) and len(track_cols):
         trk_bgr = bar[:, track_cols].astype(np.int16)
         trk_hsv = bar_hsv[:, track_cols]
         bg_bgr = bg.astype(np.int16)
@@ -175,7 +202,7 @@ def read_slider_state(
     active = (
         (white_knob_frac >= 0.025 and knob_x is not None)
         or (sat_diff > 15.0 and val_diff > 20.0)
-        or (val_diff > 70.0 and knob_diff_max >= 55.0)
+        or (val_diff > 70.0 and knob_diff_max >= 38.0 and knob_x is not None)
         or (knob_diff_max >= 50.0 and val_diff > 60.0 and knob_x is not None)
         or wood_track_active
     )

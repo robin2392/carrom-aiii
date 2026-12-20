@@ -321,6 +321,17 @@ def test_slider_false_positive_guard_wait_status_and_v2_fallback():
     gli_act, _, _, _ = vision.read_slider_state(green_lion_ina, lay, player=0)
     assert not gli_act
 
+    # Vignette-shaded wood track (dark ends [35,75,120] -> bright center [85,130,180]) with Lion knob
+    # must track true knob_x near 637 without being pulled 250+ px toward the shaded left endcap.
+    vig = np.full((2772, 1272, 3), (106, 147, 2), np.uint8)
+    xs = np.linspace(-1.0, 1.0, 988 - 285, dtype=np.float32)
+    shade = np.clip(1.0 - 0.55 * (xs ** 2), 0.35, 1.0)
+    trk_rgb = (shade[:, None] * np.array([85.0, 130.0, 180.0], np.float32))[None, :, :].astype(np.uint8)
+    vig[2435:2485, 285:988] = trk_rgb
+    vig[2435:2485, 608:666] = (40, 85, 165)
+    v_act, v_kx, _, _ = vision.read_slider_state(vig, lay, player=0)
+    assert v_act and v_kx is not None and abs(v_kx - 637.0) <= 10.0, (v_act, v_kx)
+
     # 2. wait_for_turn_ready populates diagnostic summary on timeout
     frames = iter([frame, frame, frame, frame])
     fake_det = SimpleNamespace(
