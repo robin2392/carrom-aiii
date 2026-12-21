@@ -100,14 +100,30 @@ class GameTable:
 
 
 TABLES: dict[str, GameTable] = {
-    # Delhi Lounge (arena id 2): table square_1 "SquareBigHoles" - the arena of the live capture
+    # Delhi Lounge (id 2), Paris Stage (id 1), Worn Board (id 1001): square_1 "SquareBigHoles"
     "delhi_lounge": GameTable("delhi_lounge", pocket_xy=33.1, pocket_radius=3.8,
                               puck_pocket_speed=139.0, striker_pocket_speed=88.1),
-    # most other arenas (London Park, Istanbul, Champions Path, ...): square_2 "SquareSmallHoles"
+    # most other arenas (London Park, Dubai Skybar, Mumbai, Singapore, ...): square_2 "SquareSmallHoles"
     "standard": GameTable("standard", pocket_xy=33.48, pocket_radius=3.42,
                           puck_pocket_speed=139.0, striker_pocket_speed=85.5),
+    # House of Champions (id 42): low friction (0.35), square_1 corners, small pockets (3.42)
+    "house_of_champions": GameTable("house_of_champions", pocket_xy=33.1, pocket_radius=3.42,
+                                    table_friction=0.35, puck_pocket_speed=139.0, striker_pocket_speed=85.5),
 }
 DEFAULT_TABLE = "delhi_lounge"
+
+
+def table_for_memory(striker_gate: float | None, table_friction: float | None = None) -> str | None:
+    """Infer TABLES key from TableLogic fields in memory (None if unrecognized)."""
+    if table_friction is not None and math.isfinite(table_friction) and abs(float(table_friction) - 0.35) < 0.05:
+        return "house_of_champions"
+    if striker_gate is None or not math.isfinite(striker_gate):
+        return None
+    if abs(float(striker_gate) - 88.1) < 0.6:
+        return "delhi_lounge"
+    if abs(float(striker_gate) - 85.5) < 0.6:
+        return "standard"
+    return None
 
 # swipe power -> game power p (fitted 2026-12-20 on 134 live phone shots across 6 runs with
 # models/physics.json min_pull=0.055 / drag_radius=0.221; matches clipped trajectory fits too)
@@ -140,7 +156,7 @@ _ENGINE: dict | None = None
 
 
 def engine_settings() -> dict:
-    """Engine choice from data/settings.json (read once per process)."""
+    """Engine choice from data/settings.json (CARROM_GAME_TABLE env var checked dynamically)."""
     global _ENGINE
     if _ENGINE is None:
         s = dict(ENGINE_DEFAULTS)
@@ -149,15 +165,17 @@ def engine_settings() -> dict:
             s.update({k: user[k] for k in ENGINE_DEFAULTS if k in user})
         except Exception:
             pass
-        import os
-        if os.environ.get("CARROM_GAME_TABLE"):   # set by emulator mode (inherited by planner workers)
-            s["game_table"] = os.environ["CARROM_GAME_TABLE"]
         if s["game_table"] not in TABLES:
             s["game_table"] = ENGINE_DEFAULTS["game_table"]
         if s["game_pocket_rule"] not in ("hole", "gate", "radius"):
             s["game_pocket_rule"] = ENGINE_DEFAULTS["game_pocket_rule"]
         _ENGINE = s
-    return _ENGINE
+    s = dict(_ENGINE)
+    import os
+    env_table = os.environ.get("CARROM_GAME_TABLE")   # set by emulator mode (inherited by planner workers)
+    if env_table in TABLES:
+        s["game_table"] = env_table
+    return s
 
 
 def using_game_engine() -> bool:

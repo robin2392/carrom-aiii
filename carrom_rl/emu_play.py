@@ -13,7 +13,7 @@ Use practice mode only: reading game memory in matches against real people is ch
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 import json
 import math
 import os
@@ -21,13 +21,14 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 
 from carrom_rl.android_bridge import AdbBridge, AdbTimeout
 from carrom_rl.config import BoardConfig, RewardConfig, load_board_config
-from carrom_rl.game_physics import TABLES, GamePhysicsWorld, engine_label
+from carrom_rl.game_physics import TABLES, GamePhysicsWorld, engine_label, table_for_memory
 from carrom_rl.learner import DATA, MODELS, SHOTS, STATUS, VERSION, load_settings
 from carrom_rl.memory_bridge import (EMU_CONFIG, LEGACY_DEVICE, GameMemory, emu_device_key, on_board,
                                      emulator_serial, ensure_frida_server, load_emu_config,
@@ -100,7 +101,7 @@ def classify_color(img: np.ndarray, px: float, py: float, r: int = 5) -> str:
     return "white" if (b + g + rr) / 3.0 > 140 else "black"
 
 
-def lab_color(img: np.ndarray, px: float, py: float, r: float = 10.0) -> np.ndarray | None:
+def lab_color(img: np.ndarray, px: float, py: float, r: float = 10.0, strip_glint: bool = False) -> np.ndarray | None:
     """Median CIE-Lab colour of the pixels inside radius r around (px, py). None if off screen."""
     h, w = img.shape[:2]
     x0, x1 = max(0, int(px - r)), min(w, int(px + r) + 1)
@@ -113,6 +114,12 @@ def lab_color(img: np.ndarray, px: float, py: float, r: float = 10.0) -> np.ndar
     if len(px_) == 0:
         return None
     lab = cv2.cvtColor(px_.astype(np.uint8)[None], cv2.COLOR_BGR2LAB)[0].astype(np.float64)
+    if strip_glint:
+        # Turn-start glints paint a bright neutral white streak (L*>=240) across coins.
+        glint = (lab[:, 0] >= 240.0) & (np.abs(lab[:, 1] - 128.0) < 12.0) & (np.abs(lab[:, 2] - 128.0) < 12.0)
+        keep = lab[~glint]
+        if len(keep) >= max(8, int(0.18 * len(lab))):
+            lab = keep
     return np.median(lab, axis=0)
 
 class EmuBot:
@@ -148,8 +155,24 @@ class EmuBot:
         self.mtime = None
         self._reload(first=True)
         self.planner = ShotPlanner(self.cfg, workers=4, net=self.net, **lookahead_kwargs(self.settings))
+        self._match_cols: dict[str, dict[str, str]] = {}
         print(f"  physics: {engine_label()}")
         print(f"  models: {'ShotNet' if self.net is not None else 'no ShotNet'} (v{self.version})")
+
+    def _sync_table(self, s: dict | None) -> None:
+        """Switch arena table physics dynamically when TableLogic reports a different arena tier."""
+        if not s:
+            return
+        detected = table_for_memory(s.get("strikerGate"), s.get("tableFriction"))
+        if detected is None or detected == self.table:
+            return
+        self.table = detected
+        os.environ["CARROM_GAME_TABLE"] = detected
+        self.cfg = emu_board_config(load_board_config(), detected)
+        if getattr(self, "planner", None) is not None:
+            self.planner.close()
+            self.planner = ShotPlanner(self.cfg, workers=4, net=self.net, **lookahead_kwargs(self.settings))
+        print(f"  [Arena] detected table '{detected}' ({engine_label()})", flush=True)
 
     # ------------------------------------------------------------------ models
     def _reload(self, first: bool = False) -> bool:
@@ -172,11 +195,12 @@ class EmuBot:
     # ------------------------------------------------------------------ turn state
     @staticmethod
     def active_side(s: dict) -> tuple[int | None, object]:
-        """(0 = bottom / 1 = top, active striker) when a striker sits still on a baseline."""
-        for d in s["strikers"]:
-            if abs(abs(d.y) - BASELINE_Y) < 0.05 and not d.moving:
-                return (0 if d.y < 0 else 1), d
-        return None, None
+        """(0 = bottom / 1 = top, active striker) when exactly one striker sits still on a baseline."""
+        on_base = [d for d in s["strikers"] if abs(abs(d.y) - BASELINE_Y) < 0.05]
+        if len(on_base) != 1 or on_base[0].moving:
+            return None, None
+        d = on_base[0]
+        return (0 if d.y < 0 else 1), d
 
     def wait_turn(self, timeout_s: float = 30.0):
         t_end = time.time() + timeout_s
@@ -204,40 +228,89 @@ class EmuBot:
         return None
 
     # ------------------------------------------------------------------ colours
-    def read_colors(self, s: dict) -> tuple[dict, dict]:
+    @staticmethod
+    def _coin_lab_feat(img: np.ndarray, px: float, py: float, r: float, strip_glint: bool = False) -> np.ndarray | None:
+        """5D CIE-Lab descriptor [med_L, med_a, med_b, hi_a, hi_b] capturing body colour and patterned emblems."""
+        h, w = img.shape[:2]
+        if not (r <= px <= w - r and r <= py <= h - r):
+            return None
+        x0, x1 = max(0, int(px - r)), min(w, int(px + r) + 1)
+        y0, y1 = max(0, int(py - r)), min(h, int(py + r) + 1)
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        mask = (xx - px) ** 2 + (yy - py) ** 2 <= r ** 2
+        if not np.any(mask):
+            return None
+        lab = cv2.cvtColor(img[y0:y1, x0:x1][mask].reshape(1, -1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+        if strip_glint:
+            ng = lab[lab[:, 0] <= 215.0]
+            if len(ng) >= max(5, len(lab) // 10):
+                lab = ng
+        med = np.median(lab, axis=0)
+        chroma = np.hypot(lab[:, 1] - 128.0, lab[:, 2] - 128.0)
+        top = np.argsort(chroma)[max(0, int(len(chroma) * 0.75)):]
+        hi_ab = np.mean(lab[top, 1:], axis=0)
+        return np.array([med[0], med[1], med[2], hi_ab[0], hi_ab[1]], dtype=np.float32)
+
+    def read_colors(self, s: dict, img: np.ndarray | None = None) -> tuple[dict, dict]:
         """Class of each puck: 'side0' / 'side1' (same colour as the left / right HUD coin icon) or 'red' (queen).
 
-        Skin-agnostic: every puck's colour is compared with the two HUD coin icons (practice HUD:
-        left icon = bottom player, right icon = top player), so any coin colours work.
+        Skin-agnostic: every puck's colour is compared with the two HUD coin icons (left icon = bottom
+        player, right icon = top player), with glint removal so turn-start highlights don't flip sides.
         """
-        img = self.adb.screencap()
+        if img is None:
+            img = self.adb.screencap()
         self._last_color_img = img
         k = self.screen.k
-        ref = {0: lab_color(img, *self.screen.hud["left"], r=7.0 * k),
-               1: lab_color(img, *self.screen.hud["right"], r=7.0 * k)}
+        ref = {0: self._coin_lab_feat(img, *self.screen.hud["left"], r=7.0 * k),
+               1: self._coin_lab_feat(img, *self.screen.hud["right"], r=7.0 * k)}
         if ref[0] is not None and ref[1] is not None:
             ref_dist = float(np.linalg.norm(ref[0] - ref[1]))
         else:
             ref_dist = 0.0
-        clustered = self._cluster_colors(img, s, ref if ref_dist >= 20.0 else None)
+        # Skins with dark centres and coloured outer rings need a slightly wider HUD sample.
+        if ref_dist < 25.0:
+            wide = {0: self._coin_lab_feat(img, *self.screen.hud["left"], r=14.5 * k),
+                    1: self._coin_lab_feat(img, *self.screen.hud["right"], r=14.5 * k)}
+            if wide[0] is not None and wide[1] is not None:
+                wide_dist = float(np.linalg.norm(wide[0] - wide[1]))
+                if wide_dist > ref_dist + 5.0:
+                    ref, ref_dist = wide, wide_dist
+        tl = s.get("tl")
+        match_cols = getattr(self, "_match_cols", None)
+        cached = match_cols.get(tl) if (tl and match_cols is not None) else None
+        clustered = self._cluster_colors(img, s, ref if ref_dist >= 20.0 else None, ref_dist=ref_dist)
         if clustered is not None:
-            return clustered
+            cols, side_color = clustered
+            cur_teams = {v for v in cols.values() if v in ("side0", "side1")}
+            # Never let a single-group collapse overwrite a validated two-team TableLogic cache.
+            if (len(cur_teams) == 1 and cached
+                    and all(d.id in cached for d in s["pucks"])
+                    and len({cached[d.id] for d in s["pucks"]} & {"side0", "side1"}) == 2):
+                out = {d.id: ("red" if cols.get(d.id) == "red" else cached[d.id]) for d in s["pucks"]}
+                return out, {0: "side0", 1: "side1"}
+            if tl and match_cols is not None:
+                if not self._has_turn_banner(img) and (len(cur_teams) == 2 or not cached):
+                    merged = dict(cached) if cached else {}
+                    merged.update(cols)
+                    match_cols[tl] = merged
+                    if len(match_cols) > 8:
+                        match_cols.pop(next(iter(match_cols)))
+            return cols, side_color
+        # If clustering failed (e.g. heavy transient banner), prefer clean per-match cached IDs if available.
+        if cached and all(d.id in cached for d in s["pucks"]):
+            return {d.id: cached[d.id] for d in s["pucks"]}, {0: "side0", 1: "side1"}
         if ref_dist >= 20.0:
             side_color = {0: "side0", 1: "side1"}
-            r_puck = 0.6 * COIN_R * self.screen.S
-            max_d = max(45.0, 0.30 * ref_dist)      # farther than this from both icons = queen
+            r_puck = 0.72 * COIN_R * self.screen.S
             cols = {}
             for d in s["pucks"]:
-                col = lab_color(img, *self.screen.px(d.x, d.y), r=r_puck)
+                col = self._coin_lab_feat(img, *self.screen.px(d.x, d.y), r=r_puck, strip_glint=True)
                 if col is None:
                     cols[d.id] = "side0"
                     continue
                 d0 = float(np.linalg.norm(col - ref[0]))
                 d1 = float(np.linalg.norm(col - ref[1]))
-                if min(d0, d1) > max_d:
-                    cols[d.id] = "red"
-                else:
-                    cols[d.id] = "side0" if d0 <= d1 else "side1"
+                cols[d.id] = "side0" if d0 <= d1 else "side1"
             return cols, side_color
         # HUD icons unreadable or same colour: old red / white / black rule
         cols = {d.id: classify_color(img, *self.screen.px(d.x, d.y)) for d in s["pucks"]}
@@ -281,31 +354,47 @@ class EmuBot:
         except Exception as e:  # never disturb play
             print(f"  [vision sample not saved: {e}]", flush=True)
 
-    def _cluster_colors(self, img: np.ndarray, s: dict, ref: dict | None) -> tuple[dict, dict] | None:
-        """Skin-agnostic colours: queen = the clearly reddest puck, the rest split into two colour groups
-        (2-means in Lab); the HUD icons only decide which group belongs to which side (fallback: darker
-        group = bottom). Patterned coins (e.g. dotted whites) no longer read as 'red'. None if unsure."""
-        r_puck = 0.6 * COIN_R * self.screen.S
+    def _cluster_colors(self, img: np.ndarray, s: dict, ref: dict | None, ref_dist: float = 0.0) -> tuple[dict, dict] | None:
+        """Skin-agnostic colours: queen = reddest puck (or unique chromatic HUD outlier), the rest split into
+        two colour groups via chroma-aware CIE-Lab 2-means after stripping turn-start white glints. None if unsure."""
+        r_puck = 0.72 * COIN_R * self.screen.S
         labs = {}
         for d in s["pucks"]:
-            c = lab_color(img, *self.screen.px(d.x, d.y), r=r_puck)
+            c = self._coin_lab_feat(img, *self.screen.px(d.x, d.y), r=r_puck, strip_glint=True)
             if c is not None:
                 labs[d.id] = c
         if len(labs) < 2:
             return None
         cols: dict = {}
-        # queen: OpenCV Lab a* is offset by 128; a red queen sits far above every black/white/blue coin
+        # Queen: OpenCV Lab a* is offset by 128; a red queen sits far above every black/white/blue coin.
         by_a = sorted(labs, key=lambda i: labs[i][1], reverse=True)
         a_top = labs[by_a[0]][1]
         a_next = labs[by_a[1]][1] if len(by_a) > 1 else 128.0
+        ref3_dist = float(np.linalg.norm(ref[0][:3] - ref[1][:3])) if ref is not None else 0.0
         if a_top - 128.0 > 25.0 and a_top - a_next > 15.0:
             cols[by_a[0]] = "red"
+        elif ref is not None and ref3_dist >= 80.0 and len(labs) >= 3:
+            # Handle non-red queen colours (e.g. synthetic green queen) when uniquely far from both HUD icons.
+            d_min = {i: min(float(np.linalg.norm(v[:3] - ref[0][:3])), float(np.linalg.norm(v[:3] - ref[1][:3])))
+                     for i, v in labs.items()}
+            ranked = sorted(d_min, key=d_min.get, reverse=True)
+            top_d, nxt_d = d_min[ranked[0]], d_min[ranked[1]]
+            if top_d > max(55.0, 0.35 * ref3_dist) and nxt_d < 0.7 * top_d:
+                cols[ranked[0]] = "red"
         rest = [i for i in labs if i not in cols]
         if not rest:
             return cols, {0: "side0", 1: "side1"}
         X = np.array([labs[i] for i in rest])
-        c0, c1 = X[np.argmin(X[:, 0])].copy(), X[np.argmax(X[:, 0])].copy()   # darkest / lightest seeds
-        if np.linalg.norm(c1 - c0) < 25.0:
+        # Seed 2-means with the farthest pair in 5D Lab+emblem space (separates patterned dark skins).
+        if len(X) >= 2:
+            D = np.linalg.norm(X[:, None, :] - X[None, :, :], axis=-1)
+            i0, i1 = np.unravel_index(int(np.argmax(D)), D.shape)
+            c0, c1 = X[i0].copy(), X[i1].copy()
+            max_dist = float(D[i0, i1])
+        else:
+            c0 = c1 = X[0].copy()
+            max_dist = 0.0
+        if max_dist < 25.0:
             lab_of = np.zeros(len(rest), dtype=int)       # one colour left on the board
         else:
             for _ in range(10):
@@ -325,7 +414,7 @@ class EmuBot:
                 d0, d1 = np.linalg.norm(centres[g] - ref[0]), np.linalg.norm(centres[g] - ref[1])
                 grp_side = {g: 0 if d0 <= d1 else 1}
         else:
-            grp_side = {0: 0, 1: 1}                       # darker group = bottom (black), as before
+            grp_side = {0: 0, 1: 1} if c0[0] <= c1[0] else {0: 1, 1: 0}   # darker group = bottom (black)
         for i, g in zip(rest, lab_of):
             cols[i] = f"side{grp_side.get(int(g), 0)}"
         for d in s["pucks"]:                              # off-screen samples
@@ -463,6 +552,8 @@ class EmuBot:
         Uses only the perpendicular component (the along-shot part is absorbed by the pull->power fit)."""
         rows = [json.loads(l) for l in LAUNCHES.read_text(encoding="utf-8").splitlines() if l.strip()]
         rows = [r for r in rows if "swipe_vec" in r and "meas_dir" in r and r.get("launch_ok", True)
+                and abs(float(r.get("aim_err", 0.0))) < math.radians(8.0)
+                and 0.02 < float(r.get("p", 0.0)) < 1.05
                 and r.get("device", LEGACY_DEVICE) == self.device_key][-40:]
         if len(rows) < 6:
             return
@@ -475,10 +566,16 @@ class EmuBot:
         if np.linalg.matrix_rank(A) < 2:
             return
         o, *_ = np.linalg.lstsq(A, y, rcond=None)
+        # Reject perpendicular outliers (> 6 px) and refit so single bounce/opponent rows can't hijack aim.
+        res = np.abs(A @ o - y)
+        keep = res <= 6.0
+        if int(keep.sum()) >= 6 and int(keep.sum()) < len(rows) and np.linalg.matrix_rank(A[keep]) >= 2:
+            A, y = A[keep], y[keep]
+            o, *_ = np.linalg.lstsq(A, y, rcond=None)
         if not np.all(np.abs(o) < 15.0):               # nonsense fit -> keep the old one
             return
         self.ecfg["touch_offset"] = [float(o[0]), float(o[1])]
-        self.ecfg["touch_offset_n"] = len(rows)
+        self.ecfg["touch_offset_n"] = int(len(y))
         self.ecfg.pop("aim_bias", None)
         save_emu_config(self.ecfg, self.device_key)
 
@@ -495,6 +592,7 @@ class EmuBot:
             print(f"  [Skip] striker off target ({actual_x - target_x:+.2f}); resyncing table", flush=True)
             self.select_live_tl()
             return None
+        time.sleep(0.05)                                             # let UI finish slider release before aiming
         s = self.gm.state()
         now_side, st = self.active_side(s) if s else (None, None)
         if st is None or now_side != side:
@@ -521,7 +619,10 @@ class EmuBot:
             self.adb.swipe(sx, sy, ex, ey, duration_ms=220, hold_ms=65)
         except AdbTimeout as exc:
             print(f"  [Exec] {exc}", flush=True)
-        cap = self.gm.wait_capture(timeout_s=16.0)
+        try:
+            cap = self.gm.wait_capture(timeout_s=16.0, start_timeout_s=1.8)
+        except TypeError:
+            cap = self.gm.wait_capture(timeout_s=16.0)
         return {"striker_x_game": st.x, "striker_target": target_x, "pull_px": pull, "p_target": p_target, "capture": cap,
                 "aim_bias_used": 0.0, "touch_offset": [float(ox), float(oy)],
                 "swipe": [sx, sy, ex, ey]}
@@ -540,21 +641,136 @@ class EmuBot:
             b[i] = float(img[y0:y1, x0:x1].mean())
         return b[0] - b[1]
 
-    def _score_tl_on_screen(self, cand: dict, img: np.ndarray) -> float:
-        """Score how well a candidate TableLogic matches the live screenshot."""
+    def _wood_bgr(self, img: np.ndarray) -> np.ndarray:
+        """Median BGR colour of board lane wood sampled at empty outer-lane locations."""
         h, w = img.shape[:2]
-        score = 0.0
-        for d in cand.get("pucks", []):
+        r_w = max(2, int(round(4 * self.screen.k)))
+        samples = []
+        for gx in (-24.5, 24.5, -15.0, 15.0):
+            for gy in (-19.0, 0.0, 19.0):
+                px, py = self.screen.px(gx, gy)
+                patch = img[max(0, int(py) - r_w):min(h, int(py) + r_w + 1),
+                            max(0, int(px) - r_w):min(w, int(px) + r_w + 1)]
+                if patch.size:
+                    samples.append(patch.reshape(-1, 3).astype(float).mean(0))
+        if not samples:
+            return np.array([142.0, 186.0, 246.0])
+        return np.median(samples, axis=0)
+
+    def _board_visible(self, img: np.ndarray) -> bool:
+        """True when an active Carrom board (4 dark pockets + brighter wood) is visible, not a menu/VS/modal."""
+        h, w = img.shape[:2]
+        r_pk = max(4, int(round(10 * self.screen.k)))
+        pks = []
+        for qx, qy in [(-33.2, -33.2), (33.2, -33.2), (-33.2, 33.2), (33.2, 33.2)]:
+            px, py = self.screen.px(qx, qy)
+            patch = img[max(0, int(py) - r_pk):min(h, int(py) + r_pk + 1),
+                        max(0, int(px) - r_pk):min(w, int(px) + r_pk + 1)]
+            if patch.size:
+                pks.append(float(patch.mean()))
+        if len(pks) < 4:
+            return False
+        wood_lum = float(self._wood_bgr(img).mean())
+        pk_max = max(pks)
+        return pk_max < 70.0 and wood_lum > 85.0 and (wood_lum - pk_max) > 50.0
+
+    def _has_turn_banner(self, img: np.ndarray) -> bool:
+        """True when the turn-1 'Pot all your pucks' tooltip covers a HUD coin icon or dark banner is up."""
+        k = self.screen.k
+        lref = lab_color(img, *self.screen.hud["left"], r=7.0 * k)
+        rref = lab_color(img, *self.screen.hud["right"], r=7.0 * k)
+        if (lref is not None and lref[0] < 15.0) or (rref is not None and rref[0] < 15.0):
+            return True
+        h, w = img.shape[:2]
+        r_w = max(2, int(round(4 * k)))
+        y0_samples = []
+        y15_samples = []
+        for gx in (-15.0, 15.0):
+            px, py0 = self.screen.px(gx, 0.0)
+            p0 = img[max(0, int(py0) - r_w):min(h, int(py0) + r_w + 1),
+                     max(0, int(px) - r_w):min(w, int(px) + r_w + 1)]
+            if p0.size:
+                y0_samples.append(float(p0.mean()))
+            for gy in (-15.0, 15.0):
+                px2, py2 = self.screen.px(gx, gy)
+                p2 = img[max(0, int(py2) - r_w):min(h, int(py2) + r_w + 1),
+                         max(0, int(px2) - r_w):min(w, int(px2) + r_w + 1)]
+                if p2.size:
+                    y15_samples.append(float(p2.mean()))
+        if y0_samples and y15_samples:
+            return float(np.mean(y15_samples)) - float(np.mean(y0_samples)) > 45.0
+        return False
+
+    def _striker_grad(self, img: np.ndarray, gx: float, gy: float) -> float:
+        """Mean Sobel gradient around (gx, gy): >100 on a real striker, <55 on empty baseline."""
+        px, py = self.screen.px(gx, gy)
+        h, w = img.shape[:2]
+        r = max(4, int(round(25 * self.screen.k)))
+        x0, x1 = max(0, int(px) - r), min(w, int(px) + r + 1)
+        y0, y1 = max(0, int(py) - r), min(h, int(py) + r + 1)
+        if x1 <= x0 + 2 or y1 <= y0 + 2:
+            return 0.0
+        gray = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.float64)
+        sx_ = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
+        sy_ = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
+        return float(np.mean(np.hypot(sx_, sy_)))
+
+    def _puck_screen_hits(self, cand: dict, img: np.ndarray) -> float:
+        """Fraction of candidate pucks resting on real coin pixels (distinct from board wood) in `img`."""
+        h, w = img.shape[:2]
+        pucks = cand.get("pucks", [])
+        if not pucks:
+            return 1.0
+        wood_bgr = self._wood_bgr(img)
+        r_p = max(3, int(round(0.65 * COIN_R * self.screen.S)))
+        hits = total = 0
+        for d in pucks:
             px, py = self.screen.px(d.x, d.y)
-            x0, x1 = max(0, int(px) - 4), min(w, int(px) + 5)
-            y0, y1 = max(0, int(py) - 4), min(h, int(py) + 5)
-            if x1 <= x0 or y1 <= y0:
+            x0, x1 = max(0, int(px) - r_p), min(w, int(px) + r_p + 1)
+            y0, y1 = max(0, int(py) - r_p), min(h, int(py) + r_p + 1)
+            if x1 <= x0 + 2 or y1 <= y0 + 2:
                 continue
-            b, g, r = img[y0:y1, x0:x1].reshape(-1, 3).astype(float).mean(0)
-            # empty tan board wood has (r - b) ~ 104 and g ~ 186; any puck has (r - b < 65) or (g < 120)
-            score += 1.0 if ((r - b < 65.0) or (g < 120.0)) else -1.0
-        side, _ = self.active_side(cand)
-        if side is not None:
+            total += 1
+            patch = img[y0:y1, x0:x1]
+            bgr = patch.reshape(-1, 3).astype(float).mean(0)
+            diff = float(np.linalg.norm(bgr - wood_bgr))
+            gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float64)
+            grad = float(np.mean(np.hypot(cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3),
+                                          cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3))))
+            if diff > 35.0 or grad > 40.0:
+                hits += 1
+        return hits / total if total else 1.0
+
+    @staticmethod
+    def _flip_cand(cand: dict) -> dict:
+        """Return a 180-degree rotated shallow copy of a TableLogic candidate state."""
+        def neg(d):
+            if is_dataclass(d):
+                return replace(d, x=-d.x, y=-d.y, vx=-d.vx, vy=-d.vy)
+            return SimpleNamespace(
+                id=getattr(d, "id", None), x=-d.x, y=-d.y,
+                vx=-getattr(d, "vx", 0.0), vy=-getattr(d, "vy", 0.0),
+                moving=getattr(d, "moving", False),
+            )
+
+        out = dict(cand)
+        out["strikers"] = [neg(d) for d in cand.get("strikers", [])]
+        out["pucks"] = [neg(d) for d in cand.get("pucks", [])]
+        return out
+
+    def _score_tl_on_screen(self, cand: dict, img: np.ndarray) -> float:
+        """Score how well a candidate TableLogic matches the live screenshot in its current orientation."""
+        pucks = cand.get("pucks", [])
+        frac = self._puck_screen_hits(cand, img)
+        score = (2.0 * frac - 1.0) * len(pucks)
+        side, st = self.active_side(cand)
+        if side is not None and st is not None:
+            sg_cur = self._striker_grad(img, st.x, st.y)
+            sg_opp = self._striker_grad(img, -st.x, -st.y)
+            if sg_cur > 75.0 and sg_opp < 65.0:
+                score += 10.0
+            elif sg_opp > 75.0 and sg_cur < 65.0:
+                score -= 10.0
             diff = self._slider_lit(img) * (1.0 if side == 0 else -1.0)
             if diff > 15.0:
                 score += 5.0
@@ -564,7 +780,7 @@ class EmuBot:
         return score
 
     def select_live_tl(self, img: np.ndarray | None = None) -> bool:
-        """When multiple TableLogics exist in memory, pick the one matching the live screen."""
+        """Pick the live TableLogic and 180-deg board orientation matching the live screen."""
         try:
             cands = self.gm.candidates()
         except Exception:
@@ -575,22 +791,35 @@ class EmuBot:
             return False
         if not cands:
             return False
-        if len(cands) == 1:
-            return bool(self.gm.use_tl(cands[0]["tl"]))
         if img is None:
             try:
                 img = self.adb.screencap()
             except Exception:
                 best = max(cands, key=lambda c: c.get("score", 0))
                 return bool(self.gm.use_tl(best["tl"]))
-        best = max(cands, key=lambda c: self._score_tl_on_screen(c, img))
-        return bool(self.gm.use_tl(best["tl"]))
+        cur_flip = bool(getattr(self.gm, "flip", False))
+        # Evaluate every TableLogic in both normal and 180-rotated orientations (online Player 2 flips the board).
+        choices: list[tuple[float, dict, bool]] = []
+        for c in cands:
+            choices.append((self._score_tl_on_screen(c, img), c, cur_flip))
+            if hasattr(self.gm, "flip"):
+                cf = self._flip_cand(c)
+                choices.append((self._score_tl_on_screen(cf, img), c, not cur_flip))
+        _, best_cand, best_flip = max(choices, key=lambda item: item[0])
+        if hasattr(self.gm, "flip") and best_flip != cur_flip:
+            cur_tl = getattr(self, "_last_tl", None)
+            cand_side, _ = self.active_side(best_cand)
+            if cand_side is not None or best_cand.get("tl") != cur_tl:
+                self.gm.flip = best_flip
+                print(f"  [Orient] board is {'rotated 180 deg' if best_flip else 'normal'} on screen", flush=True)
+        self._last_tl = best_cand.get("tl")
+        return bool(self.gm.use_tl(best_cand["tl"]))
 
     def _wait_while_side(self, side: int, poll_s: float = 0.25) -> None:
         """Wait quietly while the human's striker stays on their baseline."""
         last_rescan = time.time()
         while True:
-            if time.time() - last_rescan > 4.0:
+            if time.time() - last_rescan > 2.5:
                 self.select_live_tl()
                 last_rescan = time.time()
             s = self.gm.state()
@@ -615,14 +844,42 @@ class EmuBot:
             mode_desc = "top side only — bottom is human"
         print(f"=== Playing on the emulator ({mode_desc}, rotate_board={self.rotate_board}). Ctrl+C to stop. ===")
         self.select_live_tl()
+        waiting_screen = False
         while True:
             self._reload()
             got = self.wait_turn()
             if got is None:
                 waiting_human = False
-                print("[Waiting] no turn ready (is a practice match running?)", flush=True)
+                waiting_screen = False
+                print("[Waiting] no turn ready (is a match running?)", flush=True)
                 continue
             s, side, st = got
+            self._sync_table(s)
+            img = self.adb.screencap()
+            if not self._board_visible(img):
+                waiting_human = False
+                if not waiting_screen:
+                    print("[Waiting] board not on screen (menu/VS/popup)...", flush=True)
+                    waiting_screen = True
+                time.sleep(0.6)
+                continue
+            waiting_screen = False
+            # Verify (TableLogic, 180-deg flip) matches the live screen BEFORE deciding whose turn it is.
+            sg_cur = self._striker_grad(img, st.x, st.y)
+            sg_opp = self._striker_grad(img, -st.x, -st.y)
+            puck_hits = self._puck_screen_hits(s, img)
+            if (len(s["pucks"]) >= 2 and puck_hits < 0.60) or (sg_opp > 75.0 and sg_cur < 60.0):
+                if self.select_live_tl(img=img):
+                    s2 = self.gm.state()
+                    if s2 is not None:
+                        side2, st2 = self.active_side(s2)
+                        if side2 is not None and st2 is not None:
+                            s, side, st = s2, side2, st2
+                            self._sync_table(s)
+                            sg_cur = self._striker_grad(img, st.x, st.y)
+            if sg_cur < 35.0:
+                time.sleep(0.45)
+                continue
             if not self.should_play_side(side):
                 must_cover[self.bot_side] = False
                 if not waiting_human:
@@ -638,7 +895,24 @@ class EmuBot:
                 if got is None:
                     continue
                 s, side, st = got
-            cols, side_color = self.read_colors(s)
+                img = self.adb.screencap()
+            for _ in range(2):
+                if not self._has_turn_banner(img):
+                    break
+                time.sleep(0.6)
+                s_chk = self.gm.state()
+                if s_chk is None:
+                    break
+                side_chk, st_chk = self.active_side(s_chk)
+                if side_chk != side or st_chk is None:
+                    s = s_chk
+                    side, st = side_chk, st_chk
+                    break
+                s, side, st = s_chk, side_chk, st_chk
+                img = self.adb.screencap()
+            if side is None or st is None or not self._board_visible(img):
+                continue
+            cols, side_color = self.read_colors(s, img=img)
             self._save_vision_sample(s, cols, side)
             if sum(1 for c in cols.values() if c == "red") > 1:
                 print("[Waiting] board obscured by overlay/popup -> waiting...", flush=True)
@@ -673,6 +947,10 @@ class EmuBot:
             v1 = math.hypot(L["vx"], L["vy"])
             y_start = -BASELINE_Y if side == 0 else BASELINE_Y
             d_run = math.hypot(L["x"] - ex["striker_x_game"], L["y"] - y_start)
+            if d_run > 12.0:
+                print("  [Skip] captured launch was not our striker (turn switched?); retrying", flush=True)
+                self.select_live_tl()
+                continue
             # the first frame we saw may be 1-3 frames after the launch: each game frame the striker moves
             # v*dt and then loses 2.195 (slide). Pick the frame count k that explains the distance run.
             best = None
@@ -682,12 +960,10 @@ class EmuBot:
                 if best is None or abs(d_k - d_run) < best[0]:
                     best = (abs(d_k - d_run), v0k)
             v0 = best[1]
-            # If the striker hit a coin before our first captured frame, L is the bounce, not the launch:
-            # the distance run no longer fits a free slide, or the run direction disagrees with the velocity.
-            # Such shots must not feed the power/aim fits (two of them dragged the touch offset to (4,-7) px).
+            # If the striker hit a coin before our first captured frame (or another striker fired), reject
+            # from calibration: distance/direction must fit free slide, aim error < 8 deg, power in range.
             run_ang = math.atan2(L["y"] - y_start, L["x"] - ex["striker_x_game"])
             dang = abs(((run_ang - math.atan2(L["vy"], L["vx"]) + math.pi) % (2 * math.pi)) - math.pi)
-            launch_ok = bool(d_run < 0.3 or (best[0] < 0.25 and dang < math.radians(3.0)))
             p_meas = (v0 - 20.0) / 215.0
             ang_game = math.atan2(L["vy"], L["vx"])
             pdx, pdy = self.screen.x_sign * math.cos(ang_game), math.sin(ang_game)
@@ -695,6 +971,8 @@ class EmuBot:
                 pdx, pdy = -pdx, -pdy
             launch_angle_player = math.atan2(pdy, pdx)
             aim_err = ((launch_angle_player - act[1] + math.pi) % (2 * math.pi)) - math.pi
+            slide_ok = (d_run < 0.05) or (d_run < 0.3 and dang < math.radians(8.0)) or (best[0] < 0.25 and dang < math.radians(3.0))
+            launch_ok = bool(slide_ok and abs(aim_err) < math.radians(8.0) and 0.02 < p_meas < 1.05)
             _append_jsonl(LAUNCHES, {"t": time.time(), "device": self.device_key,
                                      "pull_px": ex["pull_px"], "p_target": ex["p_target"],
                                      "p": p_meas, "v0": v0, "k": self.screen.k,
@@ -736,6 +1014,10 @@ class EmuBot:
                 must_cover = {0: False, 1: False}
             real_pots = int(info["pucks_pocketed"]) + int(bool(info["queen_covered"]))
             real_total = len(s["pucks"]) - len(post["pucks"])     # all pieces that went in (any colour)
+            if post.get("tl") != s.get("tl") or real_total < -2:
+                print(f"  [warn] board changed mid-shot ({len(s['pucks'])} -> {len(post['pucks'])} pucks); resyncing", flush=True)
+                self.select_live_tl()
+                continue
             sim_pk = self._sim_check(s, ex["striker_x_game"], L, v0)
             sx_canon = self.to_player(side, ex["striker_x_game"], -BASELINE_Y if side == 0 else BASELINE_Y)[0]
             cap_id = time.strftime("%Y%m%d-%H%M%S")

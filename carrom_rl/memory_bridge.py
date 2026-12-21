@@ -43,11 +43,15 @@ def emulator_serial(adb_path: str | None = None) -> str | None:
     return None
 
 
-def on_board(x: float, y: float) -> bool:
-    """True for a puck that is on the board (potted pucks end up at +-DBL_MAX)."""
+def _is_finite_num(v: object) -> bool:
     import math
 
-    return math.isfinite(x) and math.isfinite(y) and abs(x) < 37.0 and abs(y) < 37.0
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def on_board(x: object, y: object) -> bool:
+    """True for a puck that is on the board (potted pucks end up at +-DBL_MAX)."""
+    return _is_finite_num(x) and _is_finite_num(y) and abs(float(x)) < 37.0 and abs(float(y)) < 37.0
 
 
 def ensure_frida_server(serial: str, adb_path: str | None = None) -> str:
@@ -131,13 +135,33 @@ class GameMemory:
         import frida
 
         self.device = frida.get_device(device_id, timeout=timeout_s) if device_id else frida.get_usb_device(timeout=timeout_s)
-        pid = self._find_pid()
-        if pid is None:
-            raise RuntimeError("Carrom Pool is not running on the emulator (start the game first).")
-        self.session = self.device.attach(pid)
-        self.script = self.session.create_script(AGENT_PATH.read_text(encoding="utf-8"))
-        self.script.load()
-        self.api = self.script.exports_sync
+        agent_src = AGENT_PATH.read_text(encoding="utf-8")
+        pid = None
+        last_err: Exception | None = None
+        for attempt in range(3):
+            pid = self._find_pid()
+            if pid is None:
+                raise RuntimeError("Carrom Pool is not running on the emulator (start the game first).")
+            session = None
+            try:
+                session = self.device.attach(pid)
+                script = session.create_script(agent_src)
+                script.load()
+                self.session = session
+                self.script = script
+                self.api = script.exports_sync
+                break
+            except frida.TransportError as exc:
+                last_err = exc
+                if session is not None:
+                    try:
+                        session.detach()
+                    except Exception:
+                        pass
+                if attempt < 2:
+                    time.sleep(0.5)
+        else:
+            raise last_err if last_err is not None else RuntimeError("Failed to attach Frida to Carrom Pool.")
         self.pid = pid
         cfg = load_emu_config()
         self.x_sign = -1.0 if float(cfg.get("x_sign", 1.0)) < 0 else 1.0
@@ -178,10 +202,19 @@ class GameMemory:
         if not s or not s.get("ok"):
             return None
         f = -1.0 if self.flip else 1.0
-        conv = lambda d: Disc(d["id"], f * d["x"], f * d["y"], f * d["vx"], f * d["vy"], d["r"], d["m"])  # noqa: E731
-        s["strikers"] = [conv(d) for d in s["strikers"]]
+        def conv(d: dict) -> Disc:
+            vx = float(d["vx"]) if _is_finite_num(d.get("vx")) else 0.0
+            vy = float(d["vy"]) if _is_finite_num(d.get("vy")) else 0.0
+            r = float(d["r"]) if _is_finite_num(d.get("r")) else 0.0
+            m = float(d["m"]) if _is_finite_num(d.get("m")) else 1.0
+            return Disc(d["id"], f * float(d["x"]), f * float(d["y"]), f * vx, f * vy, r, m)
+        # Note: mid-write or torn reads can return NaN -> JSON null -> None for x/y.
+        s["strikers"] = [
+            conv(d) for d in s.get("strikers", [])
+            if _is_finite_num(d.get("x")) and _is_finite_num(d.get("y"))
+        ]
         # a potted puck stays in the game's set: it animates away and then sits at +-DBL_MAX
-        s["pucks"] = [conv(d) for d in s["pucks"] if on_board(d["x"], d["y"])]
+        s["pucks"] = [conv(d) for d in s.get("pucks", []) if on_board(d.get("x"), d.get("y"))]
         return s
 
     def state(self) -> dict | None:
@@ -222,13 +255,16 @@ class GameMemory:
     def start_capture(self, max_ms: int = 8000) -> None:
         self.api.start_capture(max_ms)
 
-    def wait_capture(self, timeout_s: float = 10.0) -> dict | None:
-        t_end = time.time() + timeout_s
+    def wait_capture(self, timeout_s: float = 10.0, start_timeout_s: float | None = None) -> dict | None:
+        t_start = time.time()
+        t_end = t_start + timeout_s
         c = None
         while time.time() < t_end:
             c = self.api.get_capture()
             if c and c.get("done"):
                 return self._flip_capture(c)
+            if start_timeout_s is not None and not (c and c.get("started")) and (time.time() - t_start) >= start_timeout_s:
+                break
             time.sleep(0.05)
         self.api.stop_capture()
         return self._flip_capture(c)

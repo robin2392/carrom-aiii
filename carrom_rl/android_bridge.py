@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -25,16 +26,21 @@ ADB_CAP_TIMEOUT_S = 8.0
 ADB_INPUT_TIMEOUT_S = 8.0
 
 
-def _run_adb(cmd: list[str], timeout: float, check: bool = False) -> subprocess.CompletedProcess:
+def _run_adb(cmd: list[str], timeout: float, check: bool = False, input_data: bytes | None = None) -> subprocess.CompletedProcess:
     """subprocess.run for adb with a hard timeout so a stalled adb server can't freeze the loop.
 
     Raises AdbTimeout on timeout (caller decides whether retrying is safe).
     """
     # Not subprocess.run(timeout=...): on Windows it calls communicate() again after kill(), which
     # blocks forever if a respawned adb server inherited our pipes. Kill and walk away instead.
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, err = proc.communicate(input=input_data, timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
         try:
@@ -60,6 +66,9 @@ class AdbBridge:
         self.serial = serial or self._detect_device()
         self._capture_mode = "raw"
         self._supports_motionevent = True
+        self._evdev: dict | None = None
+        self._evdev_checked = False
+        self._evdev_tid = 100
         self.touch = None  # optional ScrcpyTouch: precise-timing swipes via scrcpy control (see enable_scrcpy_touch)
         self.last_touch_backend = "adb"
         self._tmp_cap = Path(tempfile.gettempdir()) / f"carrom_rl_cap_{self.serial or 'default'}.png"
@@ -157,6 +166,176 @@ class AdbBridge:
             self.touch.close()
             self.touch = None
 
+    @staticmethod
+    def _motionevent_ok(res: subprocess.CompletedProcess) -> bool:
+        if res.returncode != 0:
+            return False
+        msg = (res.stdout + b"\n" + res.stderr).decode("utf-8", errors="replace").lower()
+        return "unknown command" not in msg and "error:" not in msg and "invalid" not in msg
+
+    @staticmethod
+    def _parse_evdev_touch(dumpsys: str) -> dict | None:
+        """Find the active direct-touch /dev/input/eventX device and raw axis calibration from `dumpsys input`."""
+        id_to_path: dict[str, str] = {}
+        cur_id: str | None = None
+        in_hub = False
+        for raw_ln in dumpsys.splitlines():
+            if "Event Hub State:" in raw_ln:
+                in_hub = True
+                continue
+            if in_hub and "Input Reader State:" in raw_ln:
+                in_hub = False
+                break
+            if not in_hub:
+                continue
+            m_id = re.match(r"^\s*(-?\d+):\s+\S", raw_ln)
+            if m_id:
+                cur_id = m_id.group(1)
+                continue
+            m_path = re.search(r"^\s*Path:\s*(/dev/input/event\d+)", raw_ln)
+            if m_path and cur_id is not None:
+                id_to_path[cur_id] = m_path.group(1)
+
+        def _check_block(dev_id: str | None, lines: list[str] | None) -> dict | None:
+            if not dev_id or not lines or dev_id not in id_to_path:
+                return None
+            blk = "\n".join(lines)
+            if "Touch Input Mapper (mode - direct)" not in blk:
+                return None
+            mx = re.search(r"\bX:\s*min=(-?\d+),\s*max=(-?\d+)", blk)
+            my = re.search(r"\bY:\s*min=(-?\d+),\s*max=(-?\d+)", blk)
+            mv = re.search(r"Viewport:[^\n]*\borientation=(\d+)\b[^\n]*\bdeviceSize=\[(\d+),\s*(\d+)\]", blk)
+            if not (mx and my and mv):
+                return None
+            return {
+                "path": id_to_path[dev_id],
+                "raw_x_min": int(mx.group(1)),
+                "raw_x_max": int(mx.group(2)),
+                "raw_y_min": int(my.group(1)),
+                "raw_y_max": int(my.group(2)),
+                "orientation": int(mv.group(1)),
+                "dev_w": int(mv.group(2)),
+                "dev_h": int(mv.group(3)),
+            }
+
+        cur_dev: str | None = None
+        touch_lines: list[str] | None = None
+        for raw_ln in dumpsys.splitlines():
+            m_dev = re.match(r"^\s*Device\s+(-?\d+):\s", raw_ln)
+            if m_dev:
+                parsed = _check_block(cur_dev, touch_lines)
+                if parsed is not None:
+                    return parsed
+                cur_dev = m_dev.group(1)
+                touch_lines = None
+                continue
+            if "Input Dispatcher State:" in raw_ln:
+                break
+            if re.search(r"\bTouch Input Mapper\b", raw_ln):
+                parsed = _check_block(cur_dev, touch_lines)
+                if parsed is not None:
+                    return parsed
+                touch_lines = [raw_ln]
+            elif touch_lines is not None:
+                touch_lines.append(raw_ln)
+
+        return _check_block(cur_dev, touch_lines)
+
+    @staticmethod
+    def _map_to_evdev(px: float, py: float, ev: dict) -> tuple[int, int]:
+        """Map display pixel (px, py) in [0..dev_w) x [0..dev_h) to raw /dev/input/eventX integers."""
+        w = max(1, ev["dev_w"] - 1)
+        h = max(1, ev["dev_h"] - 1)
+        nx = max(0.0, min(1.0, float(px) / w))
+        ny = max(0.0, min(1.0, float(py) / h))
+        ori = int(ev.get("orientation", 0)) & 3
+        if ori == 0:
+            ux, uy = nx, ny
+        elif ori == 1:
+            ux, uy = 1.0 - ny, nx
+        elif ori == 2:
+            ux, uy = 1.0 - nx, 1.0 - ny
+        else:  # orientation 3 (270 deg CCW on LDPlayer 9): raw_x ~ py, raw_y ~ (dev_w - 1) - px
+            ux, uy = ny, 1.0 - nx
+        rx = int(round(ev["raw_x_min"] + ux * (ev["raw_x_max"] - ev["raw_x_min"])))
+        ry = int(round(ev["raw_y_min"] + uy * (ev["raw_y_max"] - ev["raw_y_min"])))
+        rx = max(ev["raw_x_min"], min(ev["raw_x_max"], rx))
+        ry = max(ev["raw_y_min"], min(ev["raw_y_max"], ry))
+        return rx, ry
+
+    def _evdev_probe(self) -> dict | None:
+        if self._evdev_checked:
+            return self._evdev
+        self._evdev_checked = True
+        try:
+            d_res = _run_adb(self._base_cmd() + ["shell", "dumpsys", "input"], ADB_INPUT_TIMEOUT_S)
+            if d_res.returncode != 0:
+                return None
+            ev = self._parse_evdev_touch(d_res.stdout.decode("utf-8", errors="replace"))
+            if ev is None:
+                return None
+            u_res = _run_adb(self._base_cmd() + ["shell", "uname", "-m"], ADB_INPUT_TIMEOUT_S)
+            arch = u_res.stdout.decode("utf-8", errors="replace").strip()
+            is_64 = "64" in arch
+            ev["fmt"] = "<qqHHi" if is_64 else "<IIHHi"
+            path = ev["path"]
+            w_direct = _run_adb(self._base_cmd() + ["shell", f"test -w {path}"], ADB_INPUT_TIMEOUT_S)
+            if w_direct.returncode == 0:
+                ev["use_su"] = False
+            else:
+                w_su = _run_adb(self._base_cmd() + ["shell", "su", "0", "test", "-w", path], ADB_INPUT_TIMEOUT_S)
+                if w_su.returncode != 0:
+                    return None
+                ev["use_su"] = True
+            self._evdev = ev
+        except Exception:
+            self._evdev = None
+        return self._evdev
+
+    def _evdev_drag_path(
+        self, pts: Sequence[tuple[float, float]], step_s: float, hold_ms: int, start_hold_s: float = 0.0
+    ) -> None:
+        ev = self._evdev or self._evdev_probe()
+        if ev is None or not pts:
+            raise RuntimeError("evdev touch device unavailable")
+        fmt = ev["fmt"]
+        self._evdev_tid = (self._evdev_tid % 65000) + 1
+        tid = self._evdev_tid
+
+        def pack(events: list[tuple[int, int, int]]) -> str:
+            raw = b"".join(struct.pack(fmt, 0, 0, t, c, v) for t, c, v in events)
+            return "".join(f"\\x{b:02x}" for b in raw)
+
+        lines = [f"exec 3>{ev['path']}"]
+        for idx, (px, py) in enumerate(pts):
+            rx, ry = self._map_to_evdev(px, py, ev)
+            evs = [(3, 47, 0), (3, 57, tid), (3, 53, rx), (3, 54, ry), (3, 58, 1)]
+            if idx == 0:
+                evs += [(1, 330, 1), (1, 325, 1)]
+            evs.append((0, 0, 0))
+            lines.append(f"printf '{pack(evs)}' >&3")
+            if idx < len(pts) - 1:
+                dt = max(step_s, start_hold_s) if idx == 0 else step_s
+                if dt > 0:
+                    lines.append(f"sleep {dt:.3f}")
+        if hold_ms > 0:
+            lines.append(f"sleep {hold_ms / 1000.0:.3f}")
+        up_evs = [(3, 57, -1), (1, 330, 0), (1, 325, 0), (0, 0, 0)]
+        lines.append(f"printf '{pack(up_evs)}' >&3")
+        lines.append("exec 3>&-")
+        script = ("\n".join(lines) + "\n").encode("ascii")
+        shell_cmd = ["su", "0", "sh"] if ev["use_su"] else ["sh"]
+        timeout = max(ADB_INPUT_TIMEOUT_S, len(pts) * step_s + start_hold_s + hold_ms / 1000.0 + 4.0)
+        _run_adb(self._base_cmd() + ["shell"] + shell_cmd, timeout, check=True, input_data=script)
+
+    @staticmethod
+    def _linear_drag_points(x1: float, y1: float, x2: float, y2: float, duration_ms: int) -> tuple[list[tuple[float, float]], float]:
+        dist = math.hypot(x2 - x1, y2 - y1)
+        steps = max(5, min(14, max(int(duration_ms // 30), int(math.ceil(dist / 20.0)))))
+        pts = [(x1 + (x2 - x1) * (k / steps), y1 + (y2 - y1) * (k / steps)) for k in range(steps + 1)]
+        step_s = max(0.010, (duration_ms / 1000.0) / steps)
+        return pts, step_s
+
     def swipe(self, x1: float, y1: float, x2: float, y2: float, duration_ms: int = 320, hold_ms: int = 90) -> None:
         if self.touch is not None and self.touch.ok:
             try:
@@ -184,9 +363,14 @@ class AdbBridge:
             parts.append(f"sleep {hold_ms / 1000.0:.3f}")
             parts.append(f"input motionevent UP {ix2} {iy2}")
             res = _run_adb(self._base_cmd() + ["shell", " && ".join(parts)], ADB_INPUT_TIMEOUT_S)
-            if res.returncode == 0:
+            if self._motionevent_ok(res):
                 return
             self._supports_motionevent = False
+
+        if hold_ms > 0 and self._evdev_probe() is not None:
+            pts, step_s = self._linear_drag_points(x1, y1, x2, y2, duration_ms)
+            self._evdev_drag_path(pts, step_s=step_s, hold_ms=hold_ms, start_hold_s=0.045)
+            return
 
         _run_adb(
             self._base_cmd() + ["shell", "input", "swipe", str(ix1), str(iy1), str(ix2), str(iy2), str(max(50, duration_ms))],
@@ -195,15 +379,51 @@ class AdbBridge:
         )
 
     def drag_path(self, pts: list[tuple[float, float]], step_s: float = 0.02, hold_ms: int = 60) -> None:
-        """One touch: DOWN at pts[0], MOVE through the rest, hold, UP at the last point (ADB motionevent)."""
+        """One touch: DOWN at pts[0], MOVE through the rest, hold, UP at the last point."""
+        if not pts:
+            return
         ip = [(int(round(x)), int(round(y))) for x, y in pts]
-        parts = [f"input motionevent DOWN {ip[0][0]} {ip[0][1]}"]
-        for x, y in ip[1:]:
-            parts.append(f"sleep {step_s:.3f}")
-            parts.append(f"input motionevent MOVE {x} {y}")
-        parts.append(f"sleep {hold_ms / 1000.0:.3f}")
-        parts.append(f"input motionevent UP {ip[-1][0]} {ip[-1][1]}")
-        _run_adb(self._base_cmd() + ["shell", " && ".join(parts)], ADB_INPUT_TIMEOUT_S, check=True)
+        if self._supports_motionevent:
+            parts = [f"input motionevent DOWN {ip[0][0]} {ip[0][1]}"]
+            for x, y in ip[1:]:
+                parts.append(f"sleep {step_s:.3f}")
+                parts.append(f"input motionevent MOVE {x} {y}")
+            parts.append(f"sleep {hold_ms / 1000.0:.3f}")
+            parts.append(f"input motionevent UP {ip[-1][0]} {ip[-1][1]}")
+            res = _run_adb(self._base_cmd() + ["shell", " && ".join(parts)], ADB_INPUT_TIMEOUT_S)
+            if self._motionevent_ok(res):
+                return
+            self._supports_motionevent = False
+
+        if self._evdev_probe() is not None:
+            self._evdev_drag_path(pts, step_s=step_s, hold_ms=hold_ms)
+            return
+
+        # Fallback for unrooted Android <= 9: split direction reversals into monotonic input swipes.
+        if len(ip) >= 2:
+            segs: list[tuple[tuple[int, int], tuple[int, int], int]] = []
+            start = ip[0]
+            prev = ip[0]
+            prev_vec: tuple[int, int] | None = None
+            n_pts = 1
+            for cur in ip[1:]:
+                vx, vy = cur[0] - prev[0], cur[1] - prev[1]
+                if (vx != 0 or vy != 0) and prev_vec is not None and (vx * prev_vec[0] + vy * prev_vec[1]) < 0:
+                    segs.append((start, prev, max(80, int(round(n_pts * step_s * 1000)))))
+                    start = prev
+                    n_pts = 0
+                if vx != 0 or vy != 0:
+                    prev_vec = (vx, vy)
+                prev = cur
+                n_pts += 1
+            segs.append((start, ip[-1], max(80, int(round(n_pts * step_s * 1000 + hold_ms)))))
+            for p0, p1, dur in segs:
+                if p0 != p1:
+                    _run_adb(
+                        self._base_cmd() + ["shell", "input", "swipe", str(p0[0]), str(p0[1]), str(p1[0]), str(p1[1]), str(dur)],
+                        ADB_INPUT_TIMEOUT_S,
+                        check=True,
+                    )
 
     def tap(self, x: float, y: float) -> None:
         _run_adb(

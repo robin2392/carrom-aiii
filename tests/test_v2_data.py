@@ -570,6 +570,114 @@ def test_table_pocket_projection_power_band_and_lookahead():
         pl.close()
 
 
+def test_emu_memory_evdev_and_active_side_guards():
+    import subprocess
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from carrom_rl import android_bridge, memory_bridge
+    from carrom_rl.emu_play import BASELINE_Y, EmuBot, Screen
+
+    # 1. GameMemory._parse_state & wait_capture guards
+    gm = memory_bridge.GameMemory.__new__(memory_bridge.GameMemory)
+    gm.flip = False
+    parsed = gm._parse_state({
+        "ok": True,
+        "strikers": [
+            {"id": "s_bad", "x": None, "y": -BASELINE_Y, "vx": 0.0, "vy": 0.0, "r": 2.55, "m": 8.2},
+            {"id": "s_ok", "x": 1.5, "y": -BASELINE_Y, "vx": None, "vy": 0.0, "r": 2.55, "m": 8.2},
+        ],
+        "pucks": [
+            {"id": "p_nan", "x": None, "y": None, "vx": 0.0, "vy": 0.0, "r": 1.91, "m": 5.0},
+            {"id": "p_ok", "x": 3.0, "y": -4.0, "vx": 0.0, "vy": 0.0, "r": 1.91, "m": 5.0},
+        ],
+    })
+    assert len(parsed["strikers"]) == 1 and parsed["strikers"][0].x == 1.5
+    assert len(parsed["pucks"]) == 1 and parsed["pucks"][0].id == "p_ok"
+
+    stopped = []
+    gm.api = SimpleNamespace(
+        get_capture=lambda: {"done": False, "started": False, "launch": None, "frames": []},
+        stop_capture=lambda: stopped.append(True) or True,
+    )
+    cap = gm.wait_capture(timeout_s=5.0, start_timeout_s=0.05)
+    assert cap is not None and not cap["started"] and stopped == [True]
+
+    # 2. GameMemory.__init__ retries transient frida.TransportError
+    import frida
+    calls = []
+
+    class FakeSession:
+        def create_script(self, _src):
+            return SimpleNamespace(load=lambda: None, exports_sync=object())
+        def detach(self):
+            pass
+
+    def fake_attach(_pid):
+        calls.append(1)
+        if len(calls) < 2:
+            raise frida.TransportError("agent connection closed unexpectedly")
+        return FakeSession()
+
+    fake_dev = SimpleNamespace(
+        enumerate_applications=lambda: [SimpleNamespace(identifier=memory_bridge.PACKAGE, pid=3943)],
+        attach=fake_attach,
+    )
+    with patch.object(frida, "get_device", return_value=fake_dev):
+        gm2 = memory_bridge.GameMemory(device_id="emulator-5554")
+    assert gm2.pid == 3943 and len(calls) == 2
+
+    # 3. Android 9 silent motionevent failure & evdev touch mapping (orientation=3, 900x1600)
+    bad = subprocess.CompletedProcess([], 0, b"", b"Error: Unknown command: motionevent\n")
+    ok = subprocess.CompletedProcess([], 0, b"", b"")
+    assert not android_bridge.AdbBridge._motionevent_ok(bad)
+    assert android_bridge.AdbBridge._motionevent_ok(ok)
+
+    dumpsys_sample = """Event Hub State:
+  Devices:
+    3: input
+      Path: /dev/input/event2
+Input Reader State:
+  Device 3: input
+    Touch Input Mapper (mode - direct):
+      Raw Touch Axes:
+        X: min=0, max=1599, flat=0, fuzz=0, resolution=0
+        Y: min=0, max=899, flat=0, fuzz=0, resolution=0
+      Viewport: displayId=0, orientation=3, logicalFrame=[0, 0, 900, 1600], physicalFrame=[0, 0, 900, 1600], deviceSize=[900, 1600]
+"""
+    ev = android_bridge.AdbBridge._parse_evdev_touch(dumpsys_sample)
+    assert ev is not None and ev["path"] == "/dev/input/event2" and ev["orientation"] == 3
+    assert android_bridge.AdbBridge._map_to_evdev(0, 0, ev) == (0, 899)
+    assert android_bridge.AdbBridge._map_to_evdev(899, 1599, ev) == (1599, 0)
+
+    ab = android_bridge.AdbBridge.__new__(android_bridge.AdbBridge)
+    ab.adb_path = "adb"
+    ab.serial = "emulator-5554"
+    ab._supports_motionevent = False
+    ab._evdev = {**ev, "fmt": "<qqHHi", "use_su": False}
+    ab._evdev_checked = True
+    ab._evdev_tid = 1
+    ab.touch = None
+    ab.last_touch_backend = "adb"
+    sent_scripts = []
+    with patch.object(android_bridge, "_run_adb", side_effect=lambda _cmd, _t, check=False, input_data=None: sent_scripts.append(input_data.decode()) or ok):
+        ab.swipe(450, 1074, 450, 1220, duration_ms=150, hold_ms=65)
+    assert "sleep 0.045" in sent_scripts[0]
+
+    # 4. EmuBot.active_side rejects dual-baseline VS loading screens & _puck_screen_hits detects stale TL
+    s_vs = {"strikers": [SimpleNamespace(x=0.0, y=-BASELINE_Y, moving=False), SimpleNamespace(x=0.0, y=BASELINE_Y, moving=False)]}
+    assert EmuBot.active_side(s_vs) == (None, None)
+    s_ok = {"strikers": [SimpleNamespace(x=0.0, y=-57.0, moving=False), SimpleNamespace(x=2.0, y=BASELINE_Y, moving=False)]}
+    assert EmuBot.active_side(s_ok)[0] == 1
+
+    bot = EmuBot.__new__(EmuBot)
+    bot.screen = Screen(900, 1600, 1.0)
+    wood = np.full((1600, 900, 3), [142, 186, 246], dtype=np.uint8)
+    px, py = bot.screen.px(0.0, 0.0)
+    wood[int(py) - 8 : int(py) + 8, int(px) - 8 : int(px) + 8] = [50, 50, 50]
+    assert bot._puck_screen_hits({"pucks": [SimpleNamespace(x=0.0, y=0.0)]}, wood) == 1.0
+    assert bot._puck_screen_hits({"pucks": [SimpleNamespace(x=10.0, y=10.0)]}, wood) == 0.0
+
+
 if __name__ == "__main__":
     for name, fn in sorted(list(globals().items())):
         if name.startswith("test_") and callable(fn):
