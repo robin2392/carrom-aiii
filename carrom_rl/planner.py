@@ -212,9 +212,125 @@ def end_turn(cfg: BoardConfig, after: Board, foul: bool) -> Board:
 
 
 def _power_penalty(power: float) -> float:
-    """Tie-breaker favoring crisp [0.68, 0.85] shots over lip-stalling soft pulls or extreme blasts."""
+    """Tie-breaker favoring crisp (>= 0.68) shots over lip-stalling soft pulls."""
     p = float(power)
-    return 0.35 * max(0.0, p - 0.85) ** 2 + 0.25 * max(0.0, 0.68 - p) ** 2
+    return 0.25 * max(0.0, 0.68 - p) ** 2
+
+
+def _segment_clear(
+    all_coins: Sequence[Point], ax: float, ay: float, bx: float, by: float, tx: float, ty: float, r2: float
+) -> bool:
+    dx, dy = bx - ax, by - ay
+    seg2 = dx * dx + dy * dy
+    if seg2 < 1e-8:
+        return True
+    for cx, cy in all_coins:
+        if abs(cx - tx) < 1e-4 and abs(cy - ty) < 1e-4:
+            continue
+        t = ((cx - ax) * dx + (cy - ay) * dy) / seg2
+        if 0.03 < t < 0.97:
+            px_i, py_i = ax + t * dx, ay + t * dy
+            if (cx - px_i) ** 2 + (cy - py_i) ** 2 < r2:
+                return False
+    return True
+
+
+def _board_openness(cfg: BoardConfig, board: Board) -> tuple[int, int, float]:
+    """Fast geometric estimate of next-turn table openness: (open_targets, clustered_targets, score)."""
+    if board.must_cover or board.queen is None:
+        targets = list(board.own)
+    elif len(board.own) <= 1:
+        targets = [board.queen]
+    else:
+        targets = list(board.own) + [board.queen]
+    if not targets:
+        return 0, 0, 0.0
+    all_coins = list(board.own) + list(board.opp) + ([board.queen] if board.queen is not None else [])
+    pockets = cfg.pocket_centers
+    base_y = float(cfg.baseline_y)
+    ghost_off = float(cfg.coin_radius + cfg.striker_radius)
+    clear_coin_r2 = (cfg.coin_radius * 1.92) ** 2
+    clear_stk_r2 = (cfg.striker_radius + cfg.coin_radius * 0.92) ** 2
+    min_sep2 = (cfg.striker_radius + cfg.coin_radius + 0.002) ** 2
+    cluster_r2 = (cfg.coin_radius * 2.45) ** 2
+    sx_grid = [float(v) for v in np.linspace(cfg.baseline_x_min, cfg.baseline_x_max, 5)
+               if all((cx - float(v)) ** 2 + (cy - base_y) ** 2 >= min_sep2 for cx, cy in all_coins)]
+    if not sx_grid:
+        sx_grid = [0.5]
+
+    n_open = 0
+    n_clustered = 0
+    for tx, ty in targets:
+        is_open = False
+        for k in range(4):
+            pkx, pky = float(pockets[k, 0]), float(pockets[k, 1])
+            dxp, dyp = pkx - tx, pky - ty
+            dp = math.hypot(dxp, dyp)
+            if dp < 1e-5:
+                continue
+            ux, uy = dxp / dp, dyp / dp
+            gx, gy = tx - ux * ghost_off, ty - uy * ghost_off
+            if not (0.03 <= gx <= 0.97 and 0.03 <= gy <= 0.97):
+                continue
+            if not _segment_clear(all_coins, tx, ty, pkx, pky, tx, ty, clear_coin_r2):
+                continue
+            for sx in sx_grid:
+                vsx, vsy = gx - sx, gy - base_y
+                ds = math.hypot(vsx, vsy)
+                if ds < 1e-5 or (vsx * ux + vsy * uy) / ds < 0.25:
+                    continue
+                if _segment_clear(all_coins, sx, base_y, gx, gy, tx, ty, clear_stk_r2):
+                    is_open = True
+                    break
+            if is_open:
+                break
+        if is_open:
+            n_open += 1
+        crowded = any(1e-8 < (cx - tx) ** 2 + (cy - ty) ** 2 < cluster_r2 for cx, cy in all_coins)
+        if crowded and not is_open:
+            n_clustered += 1
+    return n_open, n_clustered, 0.85 * n_open - 0.30 * n_clustered
+
+
+def _hi_power_cut_probes(cfg: BoardConfig, board: Board, max_targets: int = 4) -> list[np.ndarray]:
+    """Generate full-power direct/cut shots across baseline positions so rebounds explore breaking clusters."""
+    if len(board.own) < 2:
+        return []
+    targets = list(board.own) if (board.must_cover or board.queen is None) else ([board.queen] + list(board.own))
+    all_coins = list(board.own) + list(board.opp) + ([board.queen] if board.queen is not None else [])
+    pockets = cfg.pocket_centers
+    base_y = float(cfg.baseline_y)
+    ghost_off = float(cfg.coin_radius + cfg.striker_radius)
+    clear_coin_r2 = (cfg.coin_radius * 1.92) ** 2
+    clear_stk_r2 = (cfg.striker_radius + cfg.coin_radius * 0.92) ** 2
+    min_sep2 = (cfg.striker_radius + cfg.coin_radius + 0.002) ** 2
+    targets_sorted = sorted(targets, key=lambda p: nearest_pocket_dist(p, pockets))[:max_targets]
+
+    probes: list[np.ndarray] = []
+    for tx, ty in targets_sorted:
+        for k in range(4):
+            pkx, pky = float(pockets[k, 0]), float(pockets[k, 1])
+            dxp, dyp = pkx - tx, pky - ty
+            dp = math.hypot(dxp, dyp)
+            if dp < 1e-5:
+                continue
+            ux, uy = dxp / dp, dyp / dp
+            gx, gy = tx - ux * ghost_off, ty - uy * ghost_off
+            if not (0.03 <= gx <= 0.97 and 0.03 <= gy <= 0.97):
+                continue
+            if not _segment_clear(all_coins, tx, ty, pkx, pky, tx, ty, clear_coin_r2):
+                continue
+            for bpos in (0.12, 0.26, 0.38, 0.50, 0.62, 0.75, 0.88):
+                sx = cfg.baseline_x_from_pos(bpos)
+                if any((cx - sx) ** 2 + (cy - base_y) ** 2 < min_sep2 for cx, cy in all_coins):
+                    continue
+                vsx, vsy = gx - sx, gy - base_y
+                ds = math.hypot(vsx, vsy)
+                if ds < 1e-5 or (vsx * ux + vsy * uy) / ds < 0.32:
+                    continue
+                if _segment_clear(all_coins, sx, base_y, gx, gy, tx, ty, clear_stk_r2):
+                    probes.append(encode_action(bpos, math.atan2(vsy, vsx), 0.975))
+    return probes
 
 
 def _halton_wide_samples(n: int, allow_backward: bool, rng: np.random.Generator) -> list[np.ndarray]:
@@ -257,15 +373,16 @@ def _after_chunk(payload: tuple) -> list[tuple]:
 def _quick_value_worker(payload: tuple) -> list[float]:
     """Evaluate lookahead next-shot values for a batch of boards using physics rollouts."""
     cfg, boards, reward_cfg, opp_penalty, k_samples, seed_base = payload
-    rng = np.random.default_rng(seed_base)
     out: list[float] = []
     for bd in boards:
         if not bd.own and bd.queen is None:
             out.append(0.0)
             continue
+        # Reset RNG per board (common random numbers) so identical/similar boards compare fairly.
+        rng = np.random.default_rng(seed_base)
         obs = encode_board_state(cfg, None, bd.queen, bd.own, bd.must_cover)
         base_act, _ = compute_prior_and_features(obs, cfg, blocker_pucks=list(bd.opp) or None)
-        acts = [np.asarray(base_act, dtype=np.float32)]
+        acts = [np.asarray(base_act, dtype=np.float32)] + _target_priors(cfg, bd, max_targets=4)
         n_wide = k_samples // 2
         n_prior = max(0, k_samples - 1 - n_wide)
         for _ in range(n_prior):
@@ -275,15 +392,16 @@ def _quick_value_worker(payload: tuple) -> list[float]:
             acts.extend(_halton_wide_samples(n_wide, allow_backward=False, rng=rng))
         acts = [snap_striker(cfg, bd, a) for a in acts]
         res = _eval_chunk((cfg, bd, acts, [(0.0, 0.0, 0.0)], reward_cfg, opp_penalty))
+        _, _, open_bonus = _board_openness(cfg, bd)
         if k_samples <= 16 or not (cfg.exec_noise_pos or cfg.exec_noise_angle or cfg.exec_noise_power):
-            out.append(float(max(r[0] for r in res)))
+            out.append(float(max(r[0] for r in res)) + open_bonus)
             continue
         top_idx = sorted(range(len(res)), key=lambda idx: res[idx][0], reverse=True)[:2]
         v_noises = [(0.0, 0.0, 0.0)] + [
             tuple(float(rng.normal(0.0, s)) for s in cfg.exec_noise) for _ in range(2)
         ]
         v_res = _eval_chunk((cfg, bd, [acts[idx] for idx in top_idx], v_noises, reward_cfg, opp_penalty))
-        out.append(float(max(r[0] for r in v_res)))
+        out.append(float(max(r[0] for r in v_res)) + open_bonus)
     return out
 
 
@@ -512,7 +630,7 @@ class ShotPlanner:
                 sx = self.cfg.baseline_x_from_pos(b_pos)
                 for tx in (0.42, 0.46, 0.50, 0.54, 0.58):
                     ang = math.atan2(0.50 - self.cfg.baseline_y, tx - sx)
-                    for pwr in (0.90, 0.98):
+                    for pwr in (0.91, 0.985):
                         acts.append(encode_action(b_pos, ang, pwr))
                         srcs.append("break")
 
@@ -528,6 +646,11 @@ class ShotPlanner:
         for k, anc in enumerate(anchors):
             acts.append(anc.astype(np.float32))
             srcs.append(f"target#{k}")
+            if len(board.own) >= 2:
+                b_a, ang_a, p_a = decode_action(anc, self.cfg)
+                if p_a < 0.94:
+                    acts.append(encode_action(b_a, ang_a, 0.975))
+                    srcs.append(f"target#{k}+hi")
             for _ in range(n_per_anchor):
                 d = np.clip(self.rng.normal(0.0, 0.30, size=3), -0.999, 0.999).astype(np.float32)
                 acts.append(combine_with_residual(anc, d))
@@ -537,6 +660,10 @@ class ShotPlanner:
                                            self.net_samples_per_comp, self.rng):
                 acts.append(a)
                 srcs.append(src)
+        if not self._is_packed_rack(board):
+            for hp in _hi_power_cut_probes(self.cfg, board, max_targets=4):
+                acts.append(hp)
+                srcs.append("cut+hi")
         return acts, srcs
 
     def _evaluate(
@@ -627,10 +754,33 @@ class ShotPlanner:
         is_break = self._is_packed_rack(board)
         hard = (lambda i: float(decode_action(acts[i], self.cfg)[2]) >= 0.8) if is_break else (lambda i: True)  # noqa: E731
         order_top = [int(i) for i in np.argsort(scores)[::-1] if hard(top[int(i)])]
-        pot_pool = [top[i] for i in order_top][: self.strategy_pot_pool]
+        pot_pool: list[int] = []
+        seen_look: set[tuple[int, int, bool]] = set()
+        for idx_o in order_top:
+            act_i = top[idx_o]
+            b_o, a_o, p_o = decode_action(acts[act_i], self.cfg)
+            key = (int(round(b_o * 6)), int(round(a_o * 8)), p_o >= 0.94)
+            if key not in seen_look:
+                seen_look.add(key)
+                pot_pool.append(act_i)
+                if len(pot_pool) >= self.strategy_pot_pool:
+                    break
+        for idx_o in order_top:
+            if len(pot_pool) >= self.strategy_pot_pool:
+                break
+            if top[idx_o] not in pot_pool:
+                pot_pool.append(top[idx_o])
         if not pot_pool:
             pot_pool = [top[int(np.argmax(scores))]]
-        pool = list(pot_pool)
+        # Always let top safe full-power (pot + split) cuts reach lookahead alongside standard pots.
+        best_r = float(scores[order_top[0]]) if order_top else float(np.max(scores))
+        hi_pool = [
+            top[i] for i in order_top
+            if top[i] not in pot_pool
+            and float(decode_action(acts[top[i]], self.cfg)[2]) >= 0.94
+            and float(scores[i]) >= best_r - 2.5
+        ][:4]
+        pool = list(pot_pool) + hi_pool
 
         # Screen safety / defensive break shots only on break racks or when no strong pot exists.
         best_pot_exp = max((float(robust[i][1]) for i in order_top[: len(pot_pool)]), default=0.0) if robust else 0.0
@@ -662,31 +812,35 @@ class ShotPlanner:
                 extra_map[i] = outs[k * R : (k + 1) * R]
 
         rep_boards: list[Board] = []
-        cand_specs: list[tuple[int, list, float, float, int | None, int | None]] = []
+        cand_specs: list[tuple[int, list, float, float, int | None, int | None, float]] = []
         for i in pool:
             o = cached_outs[i] if (cached_outs and i in cached_outs) else extra_map[i]
             pts = float(np.mean([x[0] for x in o]))
             p_cont = float(np.mean([x[3] for x in o]))
             my_idx: int | None = None
             op_idx: int | None = None
+            cont_opens: list[float] = []
+            det_open: float | None = None
             for x in o:
                 after = Board(*x[4])
-                if x[3]:
-                    if my_idx is None and (after.own or after.queen is not None):
+                if x[3] and (after.own or after.queen is not None):
+                    op_val = _board_openness(self.cfg, after)[2]
+                    cont_opens.append(op_val)
+                    if my_idx is None:
                         my_idx = len(rep_boards)
                         rep_boards.append(after)
-                elif op_idx is None and (after.own or after.opp or after.queen is not None):
+                        det_open = op_val
+                elif not x[3] and op_idx is None and (after.own or after.opp or after.queen is not None):
                     op_idx = len(rep_boards)
                     rep_boards.append(rotate_board(end_turn(self.cfg, after, bool(x[2]))))
-                if my_idx is not None and op_idx is not None:
-                    break
-            cand_specs.append((i, o, pts, p_cont, my_idx, op_idx))
+            open_drift = (float(np.mean(cont_opens)) - det_open) if (cont_opens and det_open is not None) else 0.0
+            cand_specs.append((i, o, pts, p_cont, my_idx, op_idx, open_drift))
 
         lk_samples = min(64, self.lookahead_samples)
         rep_vals = self._quick_values_batch(rep_boards, n_samples=lk_samples)
         best, best_v, info = pool[0], -1e9, {}
-        for i, o, pts, p_cont, my_idx, op_idx in cand_specs:
-            v_my = rep_vals[my_idx] if my_idx is not None else 0.0
+        for i, o, pts, p_cont, my_idx, op_idx, open_drift in cand_specs:
+            v_my = (rep_vals[my_idx] + 0.5 * open_drift) if my_idx is not None else 0.0
             v_opp = rep_vals[op_idx] if op_idx is not None else 0.0
             v = pts + self.gamma * p_cont * v_my - self.opp_denial_weight * (1.0 - p_cont) * v_opp
             if v > best_v:
@@ -757,24 +911,52 @@ class ShotPlanner:
             srcs += new_src
             screen += [r[0] for r in self._evaluate(board, new, det)]
 
-        # 2b. Probe boosted powers along the top aim lines so crisp shots aren't left soft
+        # 2b. Probe high-power and full-force shots along top aim lines to find pot+split rebounds
         boost_acts, boost_srcs = [], []
-        for e in _ranked_screen(min(8, self.n_elite)):
+        seen_lines: set[tuple[int, int]] = set()
+        for e in _ranked_screen(min(10, self.n_elite)):
             b_e, a_e, p_e = decode_action(acts[e], self.cfg)
-            if p_e >= 0.75:
+            line_key = (int(round(b_e * 25)), int(round(a_e * 30)))
+            if line_key in seen_lines:
                 continue
+            seen_lines.add(line_key)
             base_src = srcs[e].split("+")[0]
-            for dp in (0.12, 0.24):
-                pb = min(0.90, float(p_e) + dp)
+            probes = [0.975] if p_e < 0.94 else []
+            if p_e < 0.82:
+                probes.append(min(0.90, float(p_e) + 0.16))
+            for pb in probes:
                 boost_acts.append(snap_striker(self.cfg, board, encode_action(b_e, a_e, pb)))
-                boost_srcs.append(base_src + "+boost")
+                boost_srcs.append(base_src + ("+hi" if pb >= 0.94 else "+boost"))
         if boost_acts:
             acts += boost_acts
             srcs += boost_srcs
             screen += [r[0] for r in self._evaluate(board, boost_acts, det)]
 
-        # 3. robust re-test of the top shots (plus the plain prior shot, for comparison) with execution noise
-        top = [0] + _ranked_screen(self.n_final, exclude=0)
+        # 3. robust re-test of diverse top shots (including top full-power cuts for rebound splits)
+        ranked_s = _ranked_screen(len(screen), exclude=0)
+        best_s = float(screen[ranked_s[0]]) if ranked_s else 0.0
+        base_top: list[int] = []
+        seen_top: set[tuple[int, int, bool]] = set()
+        for i in ranked_s:
+            b_i, a_i, p_i = decode_action(acts[i], self.cfg)
+            key = (int(round(b_i * 6)), int(round(a_i * 8)), p_i >= 0.94)
+            if key not in seen_top:
+                seen_top.add(key)
+                base_top.append(i)
+                if len(base_top) >= self.n_final:
+                    break
+        for i in ranked_s:
+            if len(base_top) >= self.n_final:
+                break
+            if i not in base_top:
+                base_top.append(i)
+        hi_s = [
+            i for i in ranked_s
+            if i not in base_top
+            and float(decode_action(acts[i], self.cfg)[2]) >= 0.94
+            and float(screen[i]) >= best_s - 2.5
+        ][: min(6, max(2, self.n_final // 4))]
+        top = [0] + base_top[: max(1, self.n_final - len(hi_s))] + hi_s
         noises = det + [
             tuple(float(self.rng.normal(0.0, s)) for s in self.cfg.exec_noise) for _ in range(self.n_rollouts - 1)
         ]

@@ -28,7 +28,15 @@ import numpy as np
 
 from carrom_rl.android_bridge import AdbBridge, AdbTimeout
 from carrom_rl.config import BoardConfig, RewardConfig, load_board_config
-from carrom_rl.game_physics import TABLES, GamePhysicsWorld, engine_label, table_for_memory
+from carrom_rl.game_physics import (
+    FULL_POWER_THRESHOLD,
+    STRIKER_BASE_SPAN,
+    STRIKER_MIN_SPEED,
+    TABLES,
+    GamePhysicsWorld,
+    engine_label,
+    table_for_memory,
+)
 from carrom_rl.learner import DATA, MODELS, SHOTS, STATUS, VERSION, load_settings
 from carrom_rl.memory_bridge import (EMU_CONFIG, LEGACY_DEVICE, GameMemory, emu_device_key, on_board,
                                      emulator_serial, ensure_frida_server, load_emu_config,
@@ -147,7 +155,9 @@ class EmuBot:
         self.screen = Screen(w, h, float(self.ecfg.get("x_sign", 0.0)) or 1.0)
         self.calibrated = "x_sign" in self.ecfg and "knob_k" in self.ecfg
         self.table = self.ecfg.get("table", "delhi_lounge")
-        os.environ["CARROM_GAME_TABLE"] = self.table       # planner workers inherit this
+        self.striker_v_max = float(self.ecfg.get("striker_v_max", STRIKER_MIN_SPEED + STRIKER_BASE_SPAN))
+        self._full_ring_v0s: list[float] = []
+        self._sync_physics_env()
         self.reward_cfg = RewardConfig()
         self.cfg = emu_board_config(load_board_config(), self.table)
         self.net = None
@@ -156,8 +166,14 @@ class EmuBot:
         self._reload(first=True)
         self.planner = ShotPlanner(self.cfg, workers=4, net=self.net, **lookahead_kwargs(self.settings))
         self._match_cols: dict[str, dict[str, str]] = {}
-        print(f"  physics: {engine_label()}")
+        print(f"  physics: {engine_label()} (v_max={self.striker_v_max:.1f})")
         print(f"  models: {'ShotNet' if self.net is not None else 'no ShotNet'} (v{self.version})")
+
+    def _sync_physics_env(self) -> None:
+        os.environ["CARROM_GAME_TABLE"] = self.table       # planner workers inherit these dynamically
+        os.environ["CARROM_STRIKER_MAX_SPEED"] = f"{self.striker_v_max:.3f}"
+        os.environ["CARROM_POWER_OFFSET"] = "-0.011"
+        os.environ["CARROM_POWER_SCALE"] = "0.954"
 
     def _sync_table(self, s: dict | None) -> None:
         """Switch arena table physics dynamically when TableLogic reports a different arena tier."""
@@ -167,7 +183,7 @@ class EmuBot:
         if detected is None or detected == self.table:
             return
         self.table = detected
-        os.environ["CARROM_GAME_TABLE"] = detected
+        self._sync_physics_env()
         self.cfg = emu_board_config(load_board_config(), detected)
         if getattr(self, "planner", None) is not None:
             self.planner.close()
@@ -515,20 +531,54 @@ class EmuBot:
         return None if st is None else st.x
 
     # ------------------------------------------------------------------ power
-    def pull_for_power(self, p: float) -> float:
-        """Swipe pull (px) for game power p in [0, 1]; learned from measured launches (linear fit)."""
+    def pull_for_power(self, p: float, full_ring: bool = False) -> float:
+        """Swipe pull (px) for game power p in [0, 1]; full_ring pulls past the max-force circle."""
         fit = self.ecfg.get("pull_fit")
         bw = GS * self.screen.S
+        if full_ring:
+            base_px = 210.0 * self.screen.k
+            if fit and len(fit) == 2 and fit[1] > 0:
+                base_px = max(base_px, (1.09 - float(fit[0])) / float(fit[1]))
+            return float(np.clip(base_px, 0.03 * bw, 0.32 * bw))
         if fit:
             a, b = fit
             return float(np.clip((p - a) / b, 0.03 * bw, 0.40 * bw))
         return (0.085 + 0.155 * p) * bw      # first guess (phone mapping, p ~ power)
 
+    def _update_striker_v_max(self, v0: float, full_ring: bool, launch_ok: bool) -> None:
+        """Learn the equipped striker's true max launch speed straight from memory captures."""
+        if not launch_ok or v0 < 40.0 or v0 > 450.0:
+            return
+        cur = float(getattr(self, "striker_v_max", STRIKER_MIN_SPEED + STRIKER_BASE_SPAN))
+        new_vmax = None
+        if v0 > cur + 2.0:
+            new_vmax = round(float(v0), 2)
+        elif full_ring:
+            buf = getattr(self, "_full_ring_v0s", None)
+            if buf is None:
+                buf = []
+                self._full_ring_v0s = buf
+            buf.append(float(v0))
+            if len(buf) > 3:
+                buf.pop(0)
+            if len(buf) >= 2 and max(buf) - min(buf) < 4.0 and abs(float(np.median(buf)) - cur) > 4.0:
+                new_vmax = round(float(np.median(buf)), 2)
+        if new_vmax is not None:
+            self.striker_v_max = new_vmax
+            self.ecfg["striker_v_max"] = new_vmax
+            save_emu_config(self.ecfg, self.device_key)
+            self._sync_physics_env()
+            if getattr(self, "planner", None) is not None:
+                self.planner.close()
+                self.planner = ShotPlanner(self.cfg, workers=4, net=self.net, **lookahead_kwargs(self.settings))
+            print(f"  [Striker] calibrated max speed v0={new_vmax:.1f} from memory", flush=True)
+
     def refit_pull(self) -> None:
         if not LAUNCHES.exists():
             return
         rows = [json.loads(l) for l in LAUNCHES.read_text(encoding="utf-8").splitlines() if l.strip()]
-        rows = [r for r in rows if r.get("launch_ok", True) and 0.02 < r["p"] < 0.98
+        rows = [r for r in rows if r.get("launch_ok", True) and not r.get("full_ring")
+                and 0.02 < r["p"] < 0.97
                 and r.get("device", LEGACY_DEVICE) == self.device_key]
         if len(rows) < 5:
             return
@@ -553,7 +603,7 @@ class EmuBot:
         rows = [json.loads(l) for l in LAUNCHES.read_text(encoding="utf-8").splitlines() if l.strip()]
         rows = [r for r in rows if "swipe_vec" in r and "meas_dir" in r and r.get("launch_ok", True)
                 and abs(float(r.get("aim_err", 0.0))) < math.radians(8.0)
-                and 0.02 < float(r.get("p", 0.0)) < 1.05
+                and 0.02 < float(r.get("p", 0.0)) < 2.2
                 and r.get("device", LEGACY_DEVICE) == self.device_key][-40:]
         if len(rows) < 6:
             return
@@ -600,8 +650,14 @@ class EmuBot:
             return None
         ox, oy = self.ecfg.get("touch_offset", [0.0, 0.0])           # learned touch offset (see refit_aim)
         gx, gy = self.from_player_dir(side, angle)
-        p_target = float(np.clip(power * 0.954 - 0.011, 0.0, 0.98))   # planner power -> game power
-        pull = self.pull_for_power(p_target)
+        full_ring = float(power) >= FULL_POWER_THRESHOLD
+        if full_ring:
+            vmax = float(getattr(self, "striker_v_max", STRIKER_MIN_SPEED + STRIKER_BASE_SPAN))
+            p_target = (vmax - STRIKER_MIN_SPEED) / STRIKER_BASE_SPAN
+            pull = self.pull_for_power(p_target, full_ring=True)
+        else:
+            p_target = float(np.clip(power * 0.954 - 0.011, 0.0, 0.975))   # planner power -> game power
+            pull = self.pull_for_power(p_target)
         sx, sy = self.screen.px(st.x, st.y)
         dx, dy = self.screen.x_sign * gx, -gy                       # screen direction of the shot
         ex, ey = sx - dx * pull, sy - dy * pull
@@ -613,6 +669,11 @@ class EmuBot:
             if ey > self.screen.h - 5: sc = min(sc, (self.screen.h - 5 - sy) / (ey - sy))
             pull *= sc
             ex, ey = sx - dx * pull, sy - dy * pull
+            if full_ring and sc < 0.94:
+                full_ring = False
+                fit = self.ecfg.get("pull_fit")
+                if fit and len(fit) == 2:
+                    p_target = float(np.clip(fit[0] + fit[1] * pull, 0.0, 0.98))
         ex, ey = ex - ox, ey - oy                                   # so that (S - E) - o points along the shot
         self.gm.start_capture(max_ms=15000)
         try:
@@ -623,9 +684,9 @@ class EmuBot:
             cap = self.gm.wait_capture(timeout_s=16.0, start_timeout_s=1.8)
         except TypeError:
             cap = self.gm.wait_capture(timeout_s=16.0)
-        return {"striker_x_game": st.x, "striker_target": target_x, "pull_px": pull, "p_target": p_target, "capture": cap,
-                "aim_bias_used": 0.0, "touch_offset": [float(ox), float(oy)],
-                "swipe": [sx, sy, ex, ey]}
+        return {"striker_x_game": st.x, "striker_target": target_x, "pull_px": pull, "p_target": p_target,
+                "full_ring": full_ring, "capture": cap, "aim_bias_used": 0.0,
+                "touch_offset": [float(ox), float(oy)], "swipe": [sx, sy, ex, ey]}
 
     def should_play_side(self, side: int) -> bool:
         return self.both_sides or side == self.bot_side
@@ -972,13 +1033,15 @@ class EmuBot:
             launch_angle_player = math.atan2(pdy, pdx)
             aim_err = ((launch_angle_player - act[1] + math.pi) % (2 * math.pi)) - math.pi
             slide_ok = (d_run < 0.05) or (d_run < 0.3 and dang < math.radians(8.0)) or (best[0] < 0.25 and dang < math.radians(3.0))
-            launch_ok = bool(slide_ok and abs(aim_err) < math.radians(8.0) and 0.02 < p_meas < 1.05)
+            launch_ok = bool(slide_ok and abs(aim_err) < math.radians(8.0) and 0.02 < p_meas < 2.2)
             _append_jsonl(LAUNCHES, {"t": time.time(), "device": self.device_key,
                                      "pull_px": ex["pull_px"], "p_target": ex["p_target"],
+                                     "full_ring": bool(ex.get("full_ring")),
                                      "p": p_meas, "v0": v0, "k": self.screen.k,
                                      "aim_err": aim_err, "side": side, "launch_ok": launch_ok,
                                      "swipe_vec": [ex["swipe"][0] - ex["swipe"][2], ex["swipe"][1] - ex["swipe"][3]],
                                      "meas_dir": [self.screen.x_sign * math.cos(ang_game), -math.sin(ang_game)]})
+            self._update_striker_v_max(v0, full_ring=bool(ex.get("full_ring")), launch_ok=launch_ok)
             if launch_ok:
                 self.refit_pull()
                 self.refit_aim()

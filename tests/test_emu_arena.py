@@ -284,6 +284,111 @@ def test_patterned_dark_skins_and_match_cache_guard():
     assert all(cols_end[p.id] == "side1" for p in opp_only), cols_end
 
 
+def test_striker_vmax_physics_and_emu_calibration():
+    from carrom_rl.config import load_board_config
+    from carrom_rl.game_physics import GamePhysicsWorld, make_world
+
+    tmp = Path(tempfile.mkdtemp())
+    launches_path = tmp / "emu_launches.jsonl"
+    cfg_path = tmp / "emulator.json"
+    orig_launches, orig_cfg = emu_play.LAUNCHES, emu_play.EMU_CONFIG
+    env_keys = ("CARROM_STRIKER_MAX_SPEED", "CARROM_POWER_OFFSET", "CARROM_POWER_SCALE", "CARROM_GAME_TABLE")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        for k in env_keys:
+            os.environ.pop(k, None)
+        w_def = GamePhysicsWorld(load_board_config(), table="delhi_lounge")
+        assert abs(w_def.launch_speed(1.0) - (20.0 + 215.0 * 0.925)) < 1e-4
+
+        os.environ["CARROM_STRIKER_MAX_SPEED"] = "264.0"
+        os.environ["CARROM_POWER_OFFSET"] = "-0.011"
+        os.environ["CARROM_POWER_SCALE"] = "0.954"
+        os.environ["CARROM_GAME_TABLE"] = "delhi_lounge"
+        w_emu = make_world(load_board_config())
+        assert isinstance(w_emu, GamePhysicsWorld)
+        assert abs(w_emu.launch_speed(0.975) - 264.0) < 1e-4
+        assert abs(w_emu.launch_speed(0.75) - (20.0 + 215.0 * (-0.011 + 0.954 * 0.75))) < 1e-4
+
+        emu_play.LAUNCHES = launches_path
+        import carrom_rl.memory_bridge as mb
+        mb.EMU_CONFIG = cfg_path
+
+        bot = EmuBot.__new__(EmuBot)
+        bot.device_key = "dev_vmax"
+        bot.table = "delhi_lounge"
+        bot.screen = Screen(900, 1600, 1.0)
+        bot.ecfg = {"pull_fit": [-0.425, 0.00722]}
+        bot.striker_v_max = 235.0
+        bot._full_ring_v0s = []
+        bot.planner = None
+
+        assert bot.pull_for_power(1.0, full_ring=True) >= 209.0
+        bot._update_striker_v_max(264.0, full_ring=True, launch_ok=True)
+        assert abs(bot.striker_v_max - 264.0) < 1e-3
+        assert abs(float(os.environ["CARROM_STRIKER_MAX_SPEED"]) - 264.0) < 1e-3
+
+        # refit_pull must ignore full_ring overdrive rows while refit_aim uses them
+        rows = [
+            {"device": "dev_vmax", "launch_ok": True, "full_ring": False, "pull_px": px, "p": -0.425 + 0.00722 * px}
+            for px in (140.0, 155.0, 165.0, 175.0, 185.0, 190.0)
+        ] + [
+            {"device": "dev_vmax", "launch_ok": True, "full_ring": True, "pull_px": 215.0, "p": (264.0 - 20.0) / 215.0},
+        ]
+        launches_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        bot.refit_pull()
+        a_fit, b_fit = bot.ecfg["pull_fit"]
+        assert abs(a_fit - (-0.425)) < 1e-3 and abs(b_fit - 0.00722) < 1e-5, bot.ecfg
+    finally:
+        emu_play.LAUNCHES = orig_launches
+        import carrom_rl.memory_bridge as mb
+        mb.EMU_CONFIG = orig_cfg
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_planner_prefers_high_power_pot_and_split_over_passive_pot():
+    from carrom_rl.config import RewardConfig, load_board_config
+    from carrom_rl.emu_play import emu_board_config
+    from carrom_rl.planner import Board, ShotPlanner, _board_openness, simulate_full
+    from carrom_rl.state_encoder import decode_action
+
+    env_keys = ("CARROM_STRIKER_MAX_SPEED", "CARROM_POWER_OFFSET", "CARROM_POWER_SCALE", "CARROM_GAME_TABLE")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        os.environ["CARROM_GAME_TABLE"] = "delhi_lounge"
+        os.environ["CARROM_STRIKER_MAX_SPEED"] = "264.0"
+        os.environ["CARROM_POWER_OFFSET"] = "-0.011"
+        os.environ["CARROM_POWER_SCALE"] = "0.954"
+
+        cfg = emu_board_config(load_board_config(), "delhi_lounge")
+        bd = Board(
+            own=[(0.74, 0.72), (0.49, 0.52), (0.45, 0.48), (0.53, 0.47)],
+            opp=[(0.57, 0.55), (0.54, 0.59), (0.43, 0.54), (0.22, 0.65)],
+            queen=None,
+            must_cover=False,
+        )
+        pl = ShotPlanner(cfg, workers=1, seed=42, lookahead_k=10, lookahead_samples=64, strategy="v2")
+        try:
+            res = pl.plan(bd)
+        finally:
+            pl.close()
+        b_pos, ang, pwr = decode_action(res.action, cfg)
+        assert res.expected_pocketed >= 0.90 and res.foul_prob == 0.0, res
+        assert pwr >= 0.94, f"expected high-power rebound split, got pwr={pwr:.3f} ({res.source})"
+        _, k, foul, after, cont = simulate_full(cfg, bd, b_pos, ang, pwr, RewardConfig(), 6.0)
+        n_open, n_cl, op_sc = _board_openness(cfg, after)
+        assert k == 1 and not foul and cont and n_open >= 2 and n_cl <= 1 and op_sc > 0.25, (k, foul, n_open, n_cl, op_sc)
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
     import inspect
 

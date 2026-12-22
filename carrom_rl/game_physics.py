@@ -129,6 +129,9 @@ def table_for_memory(striker_gate: float | None, table_friction: float | None = 
 # models/physics.json min_pull=0.055 / drag_radius=0.221; matches clipped trajectory fits too)
 POWER_OFFSET = -0.045
 POWER_SCALE = 0.970
+STRIKER_MIN_SPEED = 20.0
+STRIKER_BASE_SPAN = 215.0
+FULL_POWER_THRESHOLD = 0.95
 
 # pocket rule:
 #   "hole":   (MEASURED, default) a disc falls once it is entirely inside the pocket circle: centre within
@@ -182,11 +185,33 @@ def using_game_engine() -> bool:
     return str(engine_settings()["physics_engine"]).lower() == "game"
 
 
+def _env_float(name: str, default: float) -> float:
+    import os
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        v = float(raw)
+        return v if math.isfinite(v) else default
+    except ValueError:
+        return default
+
+
 def make_world(cfg: BoardConfig):
     """The physics world the planner should use (game-exact by default)."""
     if using_game_engine():
         s = engine_settings()
-        return GamePhysicsWorld(cfg, table=s["game_table"], pocket_rule=s["game_pocket_rule"])
+        max_spd = _env_float("CARROM_STRIKER_MAX_SPEED", STRIKER_MIN_SPEED + STRIKER_BASE_SPAN)
+        p_off = _env_float("CARROM_POWER_OFFSET", POWER_OFFSET)
+        p_scl = _env_float("CARROM_POWER_SCALE", POWER_SCALE)
+        return GamePhysicsWorld(
+            cfg,
+            table=s["game_table"],
+            pocket_rule=s["game_pocket_rule"],
+            power_offset=p_off,
+            power_scale=p_scl,
+            max_speed=max_spd,
+        )
     from carrom_rl.physics import PhysicsWorld
     return PhysicsWorld(cfg)
 
@@ -219,13 +244,19 @@ class GamePhysicsWorld:
     """
 
     def __init__(self, cfg: BoardConfig | None = None, table: str | GameTable = DEFAULT_TABLE,
-                 pocket_rule: str = DEFAULT_POCKET_RULE, power_offset: float = POWER_OFFSET,
-                 power_scale: float = POWER_SCALE, max_frames: int = 2000) -> None:
+                 pocket_rule: str = DEFAULT_POCKET_RULE, power_offset: float | None = None,
+                 power_scale: float | None = None, max_frames: int = 2000,
+                 max_speed: float | None = None,
+                 full_power_threshold: float = FULL_POWER_THRESHOLD) -> None:
         self.cfg = cfg or BoardConfig()
         self.table = TABLES[table] if isinstance(table, str) else table
         self.pocket_rule = pocket_rule
-        self.power_offset = float(power_offset)
-        self.power_scale = float(power_scale)
+        self.power_offset = float(_env_float("CARROM_POWER_OFFSET", POWER_OFFSET) if power_offset is None else power_offset)
+        self.power_scale = float(_env_float("CARROM_POWER_SCALE", POWER_SCALE) if power_scale is None else power_scale)
+        base_max = STRIKER_MIN_SPEED + STRIKER_BASE_SPAN
+        ms = _env_float("CARROM_STRIKER_MAX_SPEED", base_max) if max_speed is None else float(max_speed)
+        self.max_speed = max(40.0, ms)
+        self.full_power_threshold = float(full_power_threshold)
         self.max_frames = int(max_frames)
         self.pocket_centers = np.array([to_canon(*p) for p in self.table.pockets])
         # cushion half-planes: outward unit normal (nx, ny) and offset c, inside means n.p < c
@@ -281,8 +312,14 @@ class GamePhysicsWorld:
 
     def launch_speed(self, power: float) -> float:
         """Swipe power [0, 1] -> launch speed in game units / game second."""
-        p = min(1.0, max(0.0, self.power_offset + self.power_scale * float(power)))
-        return 20.0 + 215.0 * p
+        pwr = float(power)
+        base_max = STRIKER_MIN_SPEED + STRIKER_BASE_SPAN
+        if self.max_speed > base_max + 3.0 and pwr >= self.full_power_threshold:
+            return float(self.max_speed)
+        p = min(1.0, max(0.0, self.power_offset + self.power_scale * pwr))
+        if self.max_speed < base_max - 3.0:
+            return min(float(self.max_speed), STRIKER_MIN_SPEED + STRIKER_BASE_SPAN * p)
+        return STRIKER_MIN_SPEED + STRIKER_BASE_SPAN * p
 
     def shoot(self, baseline_pos: float, angle_rad: float, power: float,
               record_first_velocity: bool = False) -> ShotResult:
