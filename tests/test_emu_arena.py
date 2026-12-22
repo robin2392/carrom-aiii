@@ -389,6 +389,223 @@ def test_planner_prefers_high_power_pot_and_split_over_passive_pot():
                 os.environ[k] = v
 
 
+def test_red_opponent_last_coin_not_queen_and_accurate_when_unblocked():
+    from carrom_rl.config import RewardConfig, load_board_config
+    from carrom_rl.emu_play import emu_board_config
+    from carrom_rl.planner import Board, ShotPlanner, simulate_full
+    from carrom_rl.state_encoder import decode_action
+
+    sc = Screen(900, 1600, 1.0)
+    bot = EmuBot.__new__(EmuBot)
+    bot.screen = sc
+    r_px = int(round(COIN_R * sc.S))
+    lx, ly = int(round(sc.hud["left"][0])), int(round(sc.hud["left"][1]))
+    rx, ry = int(round(sc.hud["right"][0])), int(round(sc.hud["right"][1]))
+
+    # 1. 2 black (side0) + 1 reddish-orange opponent coin (side1) matching right HUD must NOT become 'red' Queen.
+    img = _make_board_img(sc)
+    cv2.circle(img, (lx, ly), 13, (58, 58, 58), -1)
+    cv2.circle(img, (rx, ry), 13, (35, 65, 225), -1)
+    pucks = [
+        SimpleNamespace(id="b0", x=-10.0, y=-5.0),
+        SimpleNamespace(id="b1", x=10.0, y=5.0),
+        SimpleNamespace(id="r0", x=0.0, y=8.0),
+    ]
+    for p, col in zip(pucks, [(58, 58, 58), (58, 58, 58), (35, 65, 225)]):
+        px, py = sc.px(p.x, p.y)
+        cv2.circle(img, (int(px), int(py)), r_px, col, -1)
+    bot.adb = SimpleNamespace(screencap=lambda: img)
+    cols, _ = bot.read_colors({"tl": "0xredopp", "pucks": pucks})
+    assert cols == {"b0": "side0", "b1": "side0", "r0": "side1"}, cols
+
+    # With _match_cols history from Disc Pool, cached team coin stays side1 even if HUD fades.
+    bot._match_cols = {"0xredopp": {"b0": "side0", "b1": "side0", "r0": "side1"}}
+    bot._has_turn_banner = lambda im: False
+    cols_c, _ = bot.read_colors({"tl": "0xredopp", "pucks": pucks}, img=img)
+    assert cols_c == {"b0": "side0", "b1": "side0", "r0": "side1"}, cols_c
+
+    # 2. Clear unblocked board (no clusters) picks accurate crisp speed (<0.90) instead of blasting.
+    env_keys = ("CARROM_STRIKER_MAX_SPEED", "CARROM_POWER_OFFSET", "CARROM_POWER_SCALE", "CARROM_GAME_TABLE")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        os.environ["CARROM_GAME_TABLE"] = "delhi_lounge"
+        os.environ["CARROM_STRIKER_MAX_SPEED"] = "275.0"
+        os.environ["CARROM_POWER_OFFSET"] = "-0.011"
+        os.environ["CARROM_POWER_SCALE"] = "0.954"
+        cfg = emu_board_config(load_board_config(), "delhi_lounge")
+        bd_clear = Board(own=[(0.82, 0.78), (0.20, 0.76)], opp=[(0.25, 0.30)], queen=None, must_cover=False)
+        pl = ShotPlanner(cfg, workers=1, seed=42, lookahead_k=10, lookahead_samples=64, strategy="v2")
+        try:
+            assert pl._needs_split(bd_clear) is False
+            res = pl.plan(bd_clear)
+        finally:
+            pl.close()
+        _, _, pwr = decode_action(res.action, cfg)
+        assert res.expected_pocketed >= 0.90 and pwr < 0.90, (pwr, res)
+
+        # Sinking opponent's final coin while own coins remain incurs match-loss penalty (< -10).
+        bd_last_opp = Board(own=[(0.20, 0.76)], opp=[(0.85, 0.85)], queen=None, must_cover=False)
+        sx = cfg.baseline_x_from_pos(0.50)
+        ang = math.atan2(0.85 - cfg.baseline_y, 0.85 - sx)
+        sc_lose, _, _, _, _ = simulate_full(cfg, bd_last_opp, 0.50, ang, 0.95, RewardConfig(), 6.0)
+        assert sc_lose < -10.0, sc_lose
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def test_achromatic_textured_coins_and_white_emblem_glint_safety():
+    sc = Screen(900, 1600, 1.0)
+    bot = EmuBot.__new__(EmuBot)
+    bot.screen = sc
+    bot._match_cols = {}
+    bot._has_turn_banner = lambda im: False
+    r_px = int(round(COIN_R * sc.S))
+    lx, ly = int(round(sc.hud["left"][0])), int(round(sc.hud["left"][1]))
+    rx, ry = int(round(sc.hud["right"][0])), int(round(sc.hud["right"][1]))
+
+    # 1. Neutral solid-black vs neutral dark-with-light-brick coins (close med_L, different 85th percentile L).
+    img_br = _make_board_img(sc)
+    cv2.circle(img_br, (lx, ly), 15, (52, 52, 52), -1)
+    cv2.circle(img_br, (rx, ry), 15, (72, 72, 72), -1)
+    for dy in (-6, 0, 6):
+        cv2.line(img_br, (rx - 10, ry + dy), (rx + 10, ry + dy), (195, 195, 195), 2)
+    pucks_br = []
+    for i in range(9):
+        gx, gy = -24.0 + i * 6.0, -7.0
+        pucks_br.append(SimpleNamespace(id=f"bk{i}", x=gx, y=gy))
+        px, py = sc.px(gx, gy)
+        cv2.circle(img_br, (int(px), int(py)), r_px, (52, 52, 52), -1)
+    for i in range(6):
+        gx, gy = -18.0 + i * 7.0, 7.0
+        pucks_br.append(SimpleNamespace(id=f"br{i}", x=gx, y=gy))
+        px, py = sc.px(gx, gy)
+        cx, cy = int(px), int(py)
+        cv2.circle(img_br, (cx, cy), r_px, (72, 72, 72), -1)
+        for dy in (-8, -2, 4, 10):
+            cv2.line(img_br, (cx - r_px + 4, cy + dy), (cx + r_px - 4, cy + dy), (185, 185, 185), 2)
+    bot.adb = SimpleNamespace(screencap=lambda: img_br)
+    cols_br, _ = bot.read_colors({"tl": "0xbrick", "pucks": pucks_br})
+    assert all(cols_br[f"bk{i}"] == "side0" for i in range(9)), cols_br
+    assert all(cols_br[f"br{i}"] == "side1" for i in range(6)), cols_br
+
+    # 2. Warm cream/white patterned coin with dark emblem holes stays side1 while glinted black stays side0.
+    img_wh = _make_board_img(sc)
+    cv2.circle(img_wh, (lx, ly), 13, (48, 48, 48), -1)
+    cv2.circle(img_wh, (rx, ry), 13, (195, 222, 232), -1)
+    pucks_wh = []
+    for i in range(2):
+        gx, gy = -8.0 + i * 10.0, -7.0
+        pucks_wh.append(SimpleNamespace(id=f"d{i}", x=gx, y=gy))
+        px, py = sc.px(gx, gy)
+        cx, cy = int(px), int(py)
+        cv2.circle(img_wh, (cx, cy), r_px, (48, 48, 48), -1)
+        if i == 0:
+            cv2.ellipse(img_wh, (cx + 4, cy), (r_px - 5, r_px - 4), 0, -65, 65, (255, 255, 255), 4)
+    for i in range(2):
+        gx, gy = -8.0 + i * 10.0, 7.0
+        pucks_wh.append(SimpleNamespace(id=f"w{i}", x=gx, y=gy))
+        px, py = sc.px(gx, gy)
+        cx, cy = int(px), int(py)
+        cv2.circle(img_wh, (cx, cy), r_px, (195, 222, 232), -1)
+        cv2.circle(img_wh, (cx, cy), max(4, int(round(0.55 * r_px))), (45, 45, 45), -1)
+    cols_wh, _ = bot.read_colors({"tl": "0xwhgl", "pucks": pucks_wh}, img=img_wh)
+    assert all(cols_wh[f"d{i}"] == "side0" for i in range(2)), cols_wh
+    assert all(cols_wh[f"w{i}"] == "side1" for i in range(2)), cols_wh
+
+    # 3. Single-team collapse on an uncached tl must not poison _match_cols.
+    img_one = _make_board_img(sc)
+    cv2.circle(img_one, (lx, ly), 13, (48, 48, 48), -1)
+    cv2.circle(img_one, (rx, ry), 13, (235, 235, 235), -1)
+    pucks_one = [SimpleNamespace(id=f"o{i}", x=-6.0 + i * 6.0, y=-5.0) for i in range(3)]
+    for p in pucks_one:
+        px, py = sc.px(p.x, p.y)
+        cv2.circle(img_one, (int(px), int(py)), r_px, (48, 48, 48), -1)
+    cols_one, _ = bot.read_colors({"tl": "0xsingle", "pucks": pucks_one}, img=img_one)
+    assert all(v == "side0" for v in cols_one.values()), cols_one
+    assert "0xsingle" not in bot._match_cols
+
+
+def test_evdev_drag_start_hold_warmup_and_nonboard_no_flip():
+    import subprocess
+    from unittest.mock import patch
+    from carrom_rl import android_bridge
+    from carrom_rl.config import load_board_config
+    from carrom_rl.emu_play import BASELINE_HALF, BASELINE_Y, emu_board_config
+    from carrom_rl.planner import ShotPlanner
+
+    # 1. drag_path holds initial DOWN touch (0.045s) on evdev so LDPlayer registers slider drags cleanly.
+    ok = subprocess.CompletedProcess([], 0, b"", b"")
+    ab = android_bridge.AdbBridge.__new__(android_bridge.AdbBridge)
+    ab.adb_path = "adb"
+    ab.serial = "emulator-5554"
+    ab._supports_motionevent = False
+    ab._evdev = {
+        "path": "/dev/input/event2", "raw_x_min": 0, "raw_x_max": 1599,
+        "raw_y_min": 0, "raw_y_max": 899, "orientation": 3, "dev_w": 900, "dev_h": 1600,
+        "fmt": "<qqHHi", "use_su": False,
+    }
+    ab._evdev_checked = True
+    ab._evdev_tid = 1
+    ab.touch = None
+    sent_scripts = []
+    with patch.object(android_bridge, "_run_adb", side_effect=lambda _cmd, _t, check=False, input_data=None: sent_scripts.append(input_data.decode()) or ok):
+        ab.drag_path([(450.0, 1380.0), (350.0, 1380.0)], step_s=0.02, hold_ms=150)
+    assert "sleep 0.045" in sent_scripts[0], sent_scripts[0]
+
+    # 2. select_live_tl must never flip gm.flip while a non-board screen (menu / VS popup) is visible.
+    sc = Screen(900, 1600, 1.0)
+    bot = EmuBot.__new__(EmuBot)
+    bot.screen = sc
+    menu_img = np.full((1600, 900, 3), [35, 35, 110], dtype=np.uint8)
+    cand = {
+        "tl": "0xvs",
+        "score": 2,
+        "strikers": [SimpleNamespace(id="s0", x=0.0, y=BASELINE_Y, vx=0.0, vy=0.0, moving=False)],
+        "pucks": [SimpleNamespace(id="p0", x=0.0, y=0.0, vx=0.0, vy=0.0, moving=False)],
+    }
+    bot.gm = SimpleNamespace(
+        flip=False,
+        candidates=lambda: [cand],
+        use_tl=lambda addr: True,
+    )
+    bot._flip_cand = EmuBot._flip_cand
+    bot.select_live_tl(img=menu_img)
+    assert bot.gm.flip is False
+
+    # 3. move_striker clamps reverse jogs inside slider track and exits once within retry tolerance (0.22).
+    bot.ecfg = {"slider_px_per_unit": sc.S}
+    xs = iter([-19.2, -19.35, -19.35, -19.35, -19.35])
+    drags = []
+    bot.adb = SimpleNamespace(drag_path=lambda pts, **kw: drags.append(pts))
+    bot.gm = SimpleNamespace(
+        state=lambda: {"strikers": [SimpleNamespace(x=next(xs, -19.35), y=-BASELINE_Y, moving=False)]},
+    )
+    bot.active_side = EmuBot.active_side
+    x_res = bot.move_striker(0, -19.5)
+    assert x_res is not None and abs(x_res - (-19.35)) < 1e-6 and len(drags) == 1
+    x_lo = sc.cx - BASELINE_HALF * sc.S
+    x_hi = sc.cx + BASELINE_HALF * sc.S
+    assert all(x_lo - 1e-6 <= p[0] <= x_hi + 1e-6 for p in drags[0]), drags[0]
+
+    # 4. ShotPlanner.warmup() works cleanly in single- and multi-worker modes.
+    cfg = emu_board_config(load_board_config(), "standard")
+    pl1 = ShotPlanner(cfg, workers=1)
+    try:
+        pl1.warmup()
+    finally:
+        pl1.close()
+    pl2 = ShotPlanner(cfg, workers=2)
+    try:
+        pl2.warmup()
+        assert pl2._pool is not None
+    finally:
+        pl2.close()
+
+
 if __name__ == "__main__":
     import inspect
 

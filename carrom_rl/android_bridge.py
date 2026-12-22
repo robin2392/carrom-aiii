@@ -396,7 +396,7 @@ class AdbBridge:
             self._supports_motionevent = False
 
         if self._evdev_probe() is not None:
-            self._evdev_drag_path(pts, step_s=step_s, hold_ms=hold_ms)
+            self._evdev_drag_path(pts, step_s=step_s, hold_ms=hold_ms, start_hold_s=0.045)
             return
 
         # Fallback for unrooted Android <= 9: split direction reversals into monotonic input swipes.

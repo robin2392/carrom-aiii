@@ -1,10 +1,10 @@
 {
-  "version": 22,
+  "version": 23,
   "note": "ShotNet retrained",
-  "updated": "2026-12-22 05:44:33",
+  "updated": "2026-12-22 08:44:56",
   "physics_note": "held-out (50 shots): error 0.253 -> 0.248, pocket agreement 62% -> 66%",
-  "selfplay_pot_rate": 73.4,
-  "selfplay_points_per_turn": 36.41,
+  "selfplay_pot_rate": 76.2,
+  "selfplay_points_per_turn": 38.1,
   "noise_note": "exec noise: 250 shots, real pot rate 71%; current (aim 0.69 deg, power 0.040, pos 0.008) predicts 65% (AUC 0.756, Brier 0.172); best x0.5 (aim 0.34 deg, power 0.020, pos 0.004) predicts 75% (AUC 0.773 smoothed 0.766, Brier 0.157)",
   "oldnet_points_per_turn": 11.39
 }

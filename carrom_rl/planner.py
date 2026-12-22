@@ -177,6 +177,9 @@ def simulate_full(
     cleared = not post_own and post_q is None
     if cleared and not foul:
         score += 15.0
+    # Sinking opponent's final coin while own pieces remain hands the opponent the match.
+    if opp_pocketed > 0 and board.opp and opp_pocketed >= len(board.opp) and (post_own or post_q is not None):
+        score -= 25.0
     after = Board(own=post_own, opp=post_opp, queen=post_q, must_cover=bool(info["next_must_cover"]))
     cont = (not foul) and (not cleared) and (int(info["pucks_pocketed"]) > 0 or bool(info["queen_gone"]))
     return float(score), n_potted, foul, after, cont
@@ -211,10 +214,11 @@ def end_turn(cfg: BoardConfig, after: Board, foul: bool) -> Board:
     return b
 
 
-def _power_penalty(power: float) -> float:
-    """Tie-breaker favoring crisp (>= 0.68) shots over lip-stalling soft pulls."""
+def _power_penalty(power: float, prefer_accurate: bool = False) -> float:
+    """Tie-breaker favoring crisp (>= 0.68) shots, and [0.68, 0.84] accuracy when no blockers need splitting."""
     p = float(power)
-    return 0.25 * max(0.0, 0.68 - p) ** 2
+    low = 0.25 * max(0.0, 0.68 - p) ** 2
+    return low + (0.35 * max(0.0, p - 0.84) ** 2 if prefer_accurate else 0.0)
 
 
 def _segment_clear(
@@ -346,7 +350,8 @@ def _halton_wide_samples(n: int, allow_backward: bool, rng: np.random.Generator)
 
 def _after_chunk(payload: tuple) -> list[tuple]:
     """Simulate (action, noise) pairs; return (score, own_potted, foul, turn_continues, board_after)."""
-    cfg, board, items, reward_cfg, opp_penalty = payload
+    cfg, board, items, reward_cfg, opp_penalty = payload[:5]
+    prefer_acc = bool(payload[5]) if len(payload) > 5 else False
     coin_sigma = float(getattr(cfg, "coin_noise", 0.0))
     jitter_rng = np.random.default_rng(1337) if coin_sigma > 0.0 else None
     jitter_cache: dict[tuple[float, float, float], Board] = {}
@@ -365,7 +370,7 @@ def _after_chunk(payload: tuple) -> list[tuple]:
             cfg, bd_use, float(np.clip(b + nb, 0.0, 1.0)), a + na,
             float(np.clip(p + npw, 0.1, 1.0)), reward_cfg, opp_penalty,
         )
-        out.append((s - _power_penalty(p), k, f, cont,
+        out.append((s - _power_penalty(p, prefer_accurate=prefer_acc), k, f, cont,
                     (after.own, after.opp, after.queen, after.must_cover)))
     return out
 
@@ -435,7 +440,8 @@ def _jitter_board(board: Board, sigma: float, rng: np.random.Generator) -> Board
 
 def _eval_chunk(payload: tuple) -> list[tuple[float, float, float]]:
     cfg, board, actions, noises, reward_cfg, opp_penalty = payload[:6]
-    net_payload, gamma = (payload[6], payload[7]) if len(payload) > 6 else (None, 0.0)
+    net_payload, gamma = (payload[6], payload[7]) if len(payload) > 7 else (None, 0.0)
+    prefer_acc = bool(payload[8]) if len(payload) > 8 else False
     net = _worker_net(net_payload, cfg)
     coin_sigma = float(getattr(cfg, "coin_noise", 0.0))
     jitter_rng = np.random.default_rng(1337) if coin_sigma > 0.0 else None
@@ -460,7 +466,7 @@ def _eval_chunk(payload: tuple) -> list[tuple[float, float, float]]:
                 reward_cfg,
                 opp_penalty,
             )
-            scores.append(s - _power_penalty(p))
+            scores.append(s - _power_penalty(p, prefer_accurate=prefer_acc))
             pockets.append(k)
             fouls.append(1.0 if f else 0.0)
             # Only reward continuation when an own coin was pocketed (prevents chasing uncovered-queen fouls)
@@ -540,6 +546,10 @@ def _target_priors(cfg: BoardConfig, board: Board, max_targets: int) -> list[np.
     return anchors
 
 
+def _warmup_worker(_: int = 0) -> bool:
+    return True
+
+
 class ShotPlanner:
     """Pick the best shot by Monte-Carlo simulation of candidate actions."""
 
@@ -608,6 +618,12 @@ class ShotPlanner:
         self.net = net
         self._net_payload = (f"net-{time.time()}", net.w) if net is not None else None
 
+    def warmup(self) -> None:
+        """Pre-spawn pool workers asynchronously so Turn 1 planning avoids cold-start latency."""
+        if self._pool is not None:
+            for _ in range(self.workers):
+                self._pool.submit(_warmup_worker, 0)
+
     def close(self) -> None:
         if self._pool is not None:
             self._pool.shutdown(wait=False, cancel_futures=True)
@@ -620,7 +636,17 @@ class ShotPlanner:
             return False
         return sum(1 for x, y in pts if (x - 0.5) ** 2 + (y - 0.5) ** 2 < 0.17 * 0.17) >= 10
 
-    def _candidates(self, base_act: np.ndarray, board: Board) -> tuple[list[np.ndarray], list[str]]:
+    def _needs_split(self, board: Board) -> bool:
+        """True only when packed racks or clustered/blocked own coins benefit from high-power rebound splits."""
+        if self._is_packed_rack(board):
+            return True
+        if len(board.own) < 2:
+            return False
+        n_open, n_cl, _ = _board_openness(self.cfg, board)
+        n_tgt = len(board.own) if (board.must_cover or board.queen is None) else (len(board.own) + 1)
+        return n_cl > 0 or n_open < n_tgt
+
+    def _candidates(self, base_act: np.ndarray, board: Board, needs_split: bool = True) -> tuple[list[np.ndarray], list[str]]:
         acts: list[np.ndarray] = [np.asarray(base_act, dtype=np.float32)]
         srcs: list[str] = ["prior"]
 
@@ -646,7 +672,7 @@ class ShotPlanner:
         for k, anc in enumerate(anchors):
             acts.append(anc.astype(np.float32))
             srcs.append(f"target#{k}")
-            if len(board.own) >= 2:
+            if needs_split and len(board.own) >= 2:
                 b_a, ang_a, p_a = decode_action(anc, self.cfg)
                 if p_a < 0.94:
                     acts.append(encode_action(b_a, ang_a, 0.975))
@@ -660,18 +686,20 @@ class ShotPlanner:
                                            self.net_samples_per_comp, self.rng):
                 acts.append(a)
                 srcs.append(src)
-        if not self._is_packed_rack(board):
+        if needs_split and not self._is_packed_rack(board):
             for hp in _hi_power_cut_probes(self.cfg, board, max_targets=4):
                 acts.append(hp)
                 srcs.append("cut+hi")
         return acts, srcs
 
     def _evaluate(
-        self, board: Board, acts: list[np.ndarray], noises: list[tuple], use_value: bool = False
+        self, board: Board, acts: list[np.ndarray], noises: list[tuple], use_value: bool = False,
+        prefer_accurate: bool = False,
     ) -> list[tuple[float, float, float]]:
         if not acts:
             return []
-        extra = (self._net_payload, self.gamma) if (use_value and self._net_payload is not None) else ()
+        extra = ((self._net_payload if use_value else None, self.gamma if use_value else 0.0, prefer_accurate)
+                 if (use_value or prefer_accurate) else ())
         if self._pool is None:
             return _eval_chunk((self.cfg, board, acts, noises, self.reward_cfg, self.opp_penalty, *extra))
         n_w = min(self.workers, len(acts))
@@ -686,14 +714,15 @@ class ShotPlanner:
                 results[i + j * n_w] = r
         return results
 
-    def _afters(self, board: Board, items: list[tuple]) -> list[tuple]:
+    def _afters(self, board: Board, items: list[tuple], prefer_accurate: bool = False) -> list[tuple]:
         if not items:
             return []
+        extra = (prefer_accurate,) if prefer_accurate else ()
         if self._pool is None:
-            return _after_chunk((self.cfg, board, items, self.reward_cfg, self.opp_penalty))
+            return _after_chunk((self.cfg, board, items, self.reward_cfg, self.opp_penalty, *extra))
         n_w = min(self.workers, len(items))
         chunks = [items[i::n_w] for i in range(n_w)]
-        futs = [self._pool.submit(_after_chunk, (self.cfg, board, ch, self.reward_cfg, self.opp_penalty))
+        futs = [self._pool.submit(_after_chunk, (self.cfg, board, ch, self.reward_cfg, self.opp_penalty, *extra))
                 for ch in chunks]
         res: list = [None] * len(items)
         for i, f in enumerate(futs):
@@ -749,7 +778,8 @@ class ShotPlanner:
     def _strategy_v2(self, board: Board, acts: list[np.ndarray], screen: list[float],
                      top: list[int], scores: np.ndarray,
                      robust: list[tuple[float, float, float]] | None = None,
-                     cached_outs: dict[int, list[tuple]] | None = None) -> tuple[int, dict]:
+                     cached_outs: dict[int, list[tuple]] | None = None,
+                     needs_split: bool = True) -> tuple[int, dict]:
         """Pick the shot with best expected points + physics-simulated future board value."""
         is_break = self._is_packed_rack(board)
         hard = (lambda i: float(decode_action(acts[i], self.cfg)[2]) >= 0.8) if is_break else (lambda i: True)  # noqa: E731
@@ -772,14 +802,14 @@ class ShotPlanner:
                 pot_pool.append(top[idx_o])
         if not pot_pool:
             pot_pool = [top[int(np.argmax(scores))]]
-        # Always let top safe full-power (pot + split) cuts reach lookahead alongside standard pots.
+        # Always let top safe full-power cuts reach lookahead when clusters/blockers need splitting.
         best_r = float(scores[order_top[0]]) if order_top else float(np.max(scores))
         hi_pool = [
             top[i] for i in order_top
             if top[i] not in pot_pool
             and float(decode_action(acts[top[i]], self.cfg)[2]) >= 0.94
             and float(scores[i]) >= best_r - 2.5
-        ][:4]
+        ][:4] if needs_split else []
         pool = list(pot_pool) + hi_pool
 
         # Screen safety / defensive break shots only on break racks or when no strong pot exists.
@@ -874,9 +904,11 @@ class ShotPlanner:
 
     def plan(self, board: Board) -> PlanResult:
         t0 = time.monotonic()
+        needs_split = self._needs_split(board)
+        prefer_acc = not needs_split
         obs = encode_board_state(self.cfg, None, board.queen, board.own, board.must_cover)
         base_act, _ = compute_prior_and_features(obs, self.cfg, blocker_pucks=list(board.opp) or None)
-        acts, srcs = self._candidates(base_act, board)
+        acts, srcs = self._candidates(base_act, board, needs_split=needs_split)
         if self.n_wide > 0:
             wide = self._wide_samples(self.n_wide)
             acts += wide
@@ -886,7 +918,7 @@ class ShotPlanner:
 
         # 1. screen everything with one noiseless sim
         det = [(0.0, 0.0, 0.0)]
-        screen = [r[0] for r in self._evaluate(board, acts, det)]
+        screen = [r[0] for r in self._evaluate(board, acts, det, prefer_accurate=prefer_acc)]
         packed_break = self._is_packed_rack(board)
 
         def _ranked_screen(limit: int, exclude: int | None = None) -> list[int]:
@@ -909,9 +941,9 @@ class ShotPlanner:
                     new_src.append(base_src + "+refine")
             acts += new
             srcs += new_src
-            screen += [r[0] for r in self._evaluate(board, new, det)]
+            screen += [r[0] for r in self._evaluate(board, new, det, prefer_accurate=prefer_acc)]
 
-        # 2b. Probe high-power and full-force shots along top aim lines to find pot+split rebounds
+        # 2b. Probe high-power rebound splits when blockers exist; otherwise tune accurate crisp cuts.
         boost_acts, boost_srcs = [], []
         seen_lines: set[tuple[int, int]] = set()
         for e in _ranked_screen(min(10, self.n_elite)):
@@ -921,18 +953,21 @@ class ShotPlanner:
                 continue
             seen_lines.add(line_key)
             base_src = srcs[e].split("+")[0]
-            probes = [0.975] if p_e < 0.94 else []
-            if p_e < 0.82:
-                probes.append(min(0.90, float(p_e) + 0.16))
+            if needs_split:
+                probes = [0.975] if p_e < 0.94 else []
+                if p_e < 0.82:
+                    probes.append(min(0.90, float(p_e) + 0.16))
+            else:
+                probes = [min(0.84, float(p_e) + 0.14)] if p_e < 0.74 else []
             for pb in probes:
                 boost_acts.append(snap_striker(self.cfg, board, encode_action(b_e, a_e, pb)))
                 boost_srcs.append(base_src + ("+hi" if pb >= 0.94 else "+boost"))
         if boost_acts:
             acts += boost_acts
             srcs += boost_srcs
-            screen += [r[0] for r in self._evaluate(board, boost_acts, det)]
+            screen += [r[0] for r in self._evaluate(board, boost_acts, det, prefer_accurate=prefer_acc)]
 
-        # 3. robust re-test of diverse top shots (including top full-power cuts for rebound splits)
+        # 3. robust re-test of diverse top shots (reserve hi-power slots only when splitting blockers)
         ranked_s = _ranked_screen(len(screen), exclude=0)
         best_s = float(screen[ranked_s[0]]) if ranked_s else 0.0
         base_top: list[int] = []
@@ -955,7 +990,7 @@ class ShotPlanner:
             if i not in base_top
             and float(decode_action(acts[i], self.cfg)[2]) >= 0.94
             and float(screen[i]) >= best_s - 2.5
-        ][: min(6, max(2, self.n_final // 4))]
+        ][: min(6, max(2, self.n_final // 4))] if needs_split else []
         top = [0] + base_top[: max(1, self.n_final - len(hi_s))] + hi_s
         noises = det + [
             tuple(float(self.rng.normal(0.0, s)) for s in self.cfg.exec_noise) for _ in range(self.n_rollouts - 1)
@@ -963,7 +998,7 @@ class ShotPlanner:
         cached_outs: dict[int, list[tuple]] | None = None
         if self.lookahead_k > 0 and self.strategy == "v2":
             R3 = len(noises)
-            all_outs = self._afters(board, [(acts[i], n) for i in top for n in noises])
+            all_outs = self._afters(board, [(acts[i], n) for i in top for n in noises], prefer_accurate=prefer_acc)
             cached_outs = {}
             robust = []
             for k_idx, act_i in enumerate(top):
@@ -975,7 +1010,7 @@ class ShotPlanner:
                     float(np.mean([1.0 if x[2] else 0.0 for x in o])),
                 ))
         else:
-            robust = self._evaluate(board, [acts[i] for i in top], noises, use_value=False)
+            robust = self._evaluate(board, [acts[i] for i in top], noises, use_value=False, prefer_accurate=prefer_acc)
         scores = np.array([r[0] for r in robust])
         scores[0] += 1e-3  # tie -> prefer the simple geometric shot
         if packed_break:
