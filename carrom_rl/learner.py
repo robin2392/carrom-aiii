@@ -30,6 +30,7 @@ MODELS = Path("models")
 SHOTS = DATA / "shots.jsonl"
 TRAJS = DATA / "trajectories.jsonl"
 SETTINGS = DATA / "settings.json"
+CORRECTIONS = DATA / "shot_corrections.jsonl"
 STATE = DATA / "learner_state.json"
 STATUS = DATA / "learner_status.json"
 LOG = DATA / "learner.log"
@@ -48,6 +49,10 @@ DEFAULT_SETTINGS = {
     "break_test_games": 12,          # first N opening breaks use one fixed shot (phone repeatability test)
     "learn_every_shots": 25,         # physics check per this many new real shots
     "shotnet_every_shots": 100,      # retrain ShotNet on this cadence (or immediately if physics updated)
+    "online_shotnet_every": 1,       # fast local CPU ShotNet update every N new real shots (0 = off)
+    "online_replay_samples": 2048,   # replay mix from local selfplay_samples.json.gz during per-shot update
+    "online_epochs": 2,
+    "online_lr": 5e-5,
     "budget_usd_per_session": 2.0,   # cloud spend cap per play session (estimate)
     "selfplay_containers": 4,        # 2 waves of 2 on Tier 1 (~4.5 min)
     "selfplay_minutes": 2.0,
@@ -147,6 +152,195 @@ def real_success_samples() -> list[dict]:
                     "must_cover": bool(r.get("must_cover")), "targets": [[float(x) for x in encode_action(*r["action"])]],
                     "target_w": [1.0], "value": None, "weight": 3.0})
     return out
+
+
+def _runtime_board_config(settings: dict) -> tuple:
+    """Load BoardConfig synced to active emulator table/speed when playing in emulator mode."""
+    from carrom_rl.config import load_board_config
+
+    cfg = load_board_config()
+    extras: dict = {}
+    if str(settings.get("device_mode", "phone")).lower() == "emulator":
+        try:
+            from carrom_rl.emu_play import emu_board_config
+            from carrom_rl.game_physics import STRIKER_BASE_SPAN, STRIKER_MIN_SPEED, TABLES
+            from carrom_rl.memory_bridge import load_emu_config
+
+            ecfg = load_emu_config()
+            tbl = str(ecfg.get("table") or settings.get("game_table") or "delhi_lounge")
+            if tbl not in TABLES:
+                tbl = "delhi_lounge"
+            vmax = float(ecfg.get("striker_v_max", STRIKER_MIN_SPEED + STRIKER_BASE_SPAN))
+            os.environ["CARROM_GAME_TABLE"] = tbl
+            os.environ["CARROM_STRIKER_MAX_SPEED"] = f"{vmax:.3f}"
+            os.environ["CARROM_POWER_OFFSET"] = "-0.011"
+            os.environ["CARROM_POWER_SCALE"] = "0.954"
+            cfg = emu_board_config(cfg, tbl)
+            extras = {
+                "CARROM_GAME_TABLE": tbl,
+                "CARROM_STRIKER_MAX_SPEED": vmax,
+                "CARROM_POWER_OFFSET": -0.011,
+                "CARROM_POWER_SCALE": 0.954,
+            }
+        except Exception:
+            pass
+    return cfg, extras
+
+
+def _shot_key(r: dict) -> str:
+    a = r.get("action") or [0.0, 0.0, 0.0]
+    return f"{float(r.get('t', 0.0)):.2f}|{int(r.get('player', 0))}|{float(a[1]):.4f}"
+
+
+def _load_corrections() -> dict[str, list[float] | None]:
+    out: dict[str, list[float] | None] = {}
+    if not CORRECTIONS.exists():
+        return out
+    for ln in CORRECTIONS.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+            out[str(rec["key"])] = rec.get("safe_action")
+        except Exception:
+            continue
+    return out
+
+
+def _append_correction(key: str, safe_action: list[float] | None, foul: bool, reward: float) -> None:
+    DATA.mkdir(parents=True, exist_ok=True)
+    with CORRECTIONS.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"key": key, "safe_action": safe_action, "foul": bool(foul), "reward": round(float(reward), 3)}) + "\n")
+
+
+def _real_turn_values(rows: list[dict], gamma: float = 0.9) -> list[float]:
+    """Compute backward realized turn-return value [-20, 45] per consecutive real shot sequence."""
+    vals = [0.0] * len(rows)
+    for i in range(len(rows) - 1, -1, -1):
+        r = rows[i]
+        rew = max(-25.0, min(45.0, float(r.get("reward", 0.0))))
+        cont = False
+        if i + 1 < len(rows) and not r.get("foul"):
+            nxt = rows[i + 1]
+            same_player = r.get("player") == nxt.get("player")
+            dt = float(nxt.get("t", 0.0)) - float(r.get("t", 0.0))
+            potted = int(r.get("pocketed", 0)) > 0 or bool(r.get("queen_covered"))
+            if same_player and 0.0 <= dt <= 25.0 and potted and len(nxt.get("pre_own", [])) < len(r.get("pre_own", [])):
+                cont = True
+        g = rew + (gamma * vals[i + 1] if cont else 0.0)
+        vals[i] = max(-20.0, min(45.0, float(g)))
+    return vals
+
+
+def _classify_real_shot(r: dict) -> tuple[bool, bool, bool]:
+    n_pre = len(r["pre_own"]) + (1 if r.get("pre_queen") else 0)
+    n_post = len(r.get("post_own", [])) + (1 if r.get("post_queen") else 0)
+    last_before_queen = bool(r.get("pre_queen") and r.get("post_queen") and not r.get("post_own"))
+    is_foul = bool(r.get("foul"))
+    rew = float(r.get("reward", 0.0))
+    is_success = (not is_foul) and (not last_before_queen) and (n_post < n_pre or bool(r.get("queen_covered")))
+    is_poor = is_foul or last_before_queen or ((not is_success) and rew <= 0.0)
+    return is_success, is_poor, is_foul
+
+
+def real_training_samples(
+    cfg=None, max_shots: int = 600, max_new_corrections: int = 6
+) -> tuple[list[dict], dict[str, int]]:
+    """Convert real shots (successes, misses, and fouls) into ShotNet policy + value samples.
+
+    Successes reinforce the executed shot; fouls / weak misses train the value head on the real
+    outcome, push policy density away from the failed action, and imitate a safe counterfactual
+    alternative solved on that exact board (cached in data/shot_corrections.jsonl).
+    """
+    from carrom_rl.config import load_board_config
+    from carrom_rl.planner import Board, find_counterfactual_safe_shot
+    from carrom_rl.state_encoder import encode_action
+
+    stats = {"success": 0, "foul": 0, "poor": 0, "corrected": 0}
+    if not SHOTS.exists():
+        return [], stats
+    if cfg is None:
+        cfg = load_board_config()
+
+    rows = []
+    for ln in SHOTS.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        r = json.loads(ln)
+        if ("pre_own" not in r or "action" not in r or r.get("obscured")
+                or not r.get("settled", True) or r.get("touch") == "scrcpy"):
+            continue
+        rows.append(r)
+    if len(rows) > max_shots:
+        rows = rows[-max_shots:]
+    if not rows:
+        return [], stats
+
+    vals = _real_turn_values(rows)
+    corrections = _load_corrections()
+    solved_now = 0
+    for r in reversed(rows):
+        if solved_now >= max_new_corrections:
+            break
+        _, is_poor, is_foul = _classify_real_shot(r)
+        if not is_poor:
+            continue
+        key = _shot_key(r)
+        if key in corrections:
+            continue
+        b_cmd, ang_cmd, pwr_cmd = r["action"]
+        if r.get("striker_x") is not None:
+            b_cmd = cfg.pos_from_baseline_x(float(r["striker_x"]))
+        act = [round(float(x), 5) for x in encode_action(float(b_cmd), float(ang_cmd), float(pwr_cmd))]
+        bd = Board(
+            own=[tuple(x) for x in r["pre_own"]],
+            opp=[tuple(x) for x in r.get("pre_opp", [])],
+            queen=tuple(r["pre_queen"]) if r.get("pre_queen") else None,
+            must_cover=bool(r.get("must_cover")),
+        )
+        safe_act = find_counterfactual_safe_shot(cfg, bd, act)
+        corrections[key] = safe_act
+        _append_correction(key, safe_act, is_foul, float(r.get("reward", 0.0)))
+        solved_now += 1
+
+    out: list[dict] = []
+    for r, val_i in zip(rows, vals):
+        b_cmd, ang_cmd, pwr_cmd = r["action"]
+        if r.get("striker_x") is not None:
+            b_cmd = cfg.pos_from_baseline_x(float(r["striker_x"]))
+        act = [round(float(x), 5) for x in encode_action(float(b_cmd), float(ang_cmd), float(pwr_cmd))]
+
+        is_success, is_poor, is_foul = _classify_real_shot(r)
+        base = {
+            "own": r["pre_own"],
+            "opp": r.get("pre_opp", []),
+            "queen": r.get("pre_queen"),
+            "must_cover": bool(r.get("must_cover")),
+            "value": round(float(val_i), 3),
+        }
+        if is_success:
+            stats["success"] += 1
+            out.append({
+                **base,
+                "targets": [act],
+                "target_w": [1.0],
+                "weight": 4.5 if r.get("device") == "emulator" else 3.0,
+            })
+        elif is_poor:
+            stats["foul" if is_foul else "poor"] += 1
+            key = _shot_key(r)
+            safe_act = corrections.get(key)
+            if safe_act is not None:
+                stats["corrected"] += 1
+            out.append({
+                **base,
+                "targets": [safe_act] if safe_act is not None else [],
+                "target_w": [1.0] if safe_act is not None else [],
+                "weight": (2.5 if is_foul else 1.5) if safe_act is not None else 0.0,
+                "neg_actions": [act],
+                "neg_weight": 3.5 if is_foul else 1.5,
+            })
+    return out, stats
 
 
 def bump_version(note: str, **extra) -> int:
@@ -301,13 +495,18 @@ def step_physics(settings: dict, backend) -> tuple[float, str, bool]:
     return cost, "kept current physics | " + verdict, False
 
 
-def step_noise() -> tuple[str, bool]:
+def step_noise(settings: dict | None = None) -> tuple[str, bool]:
     """Re-fit the planner's execution noise on recent real shots (local CPU, no cloud cost)."""
     from carrom_rl.config import load_board_config, save_board_config
-    from carrom_rl.exec_noise import update_config_noise, usable_shots
+    from carrom_rl.exec_noise import MIN_SHOTS, update_config_noise, usable_shots
 
     cfg = load_board_config()
-    new_cfg, lines = update_config_noise(cfg, usable_shots(SHOTS), workers=3)
+    shots = []
+    if settings and str(settings.get("device_mode", "phone")).lower() == "emulator":
+        shots = usable_shots(SHOTS, device="emulator")
+    if len(shots) < MIN_SHOTS:
+        shots = usable_shots(SHOTS)
+    new_cfg, lines = update_config_noise(cfg, shots, workers=3)
     for ln in lines:
         log("  [noise] " + ln)
     if new_cfg is None:
@@ -323,12 +522,90 @@ def _apply(base, fixed: dict):
     return replace(base, **fixed) if fixed else base
 
 
+def load_local_replay(max_items: int = 12000) -> list[dict]:
+    """Load local self-play replay samples once for fast per-shot incremental fine-tuning."""
+    import gzip
+
+    path = MODELS / "selfplay_samples.json.gz"
+    if not path.exists():
+        return []
+    try:
+        items = json.loads(gzip.decompress(path.read_bytes()))
+        return items[-max_items:] if len(items) > max_items else items
+    except Exception:
+        return []
+
+
+def step_shotnet_online(settings: dict, replay_pool: list[dict]) -> tuple[str, bool]:
+    """Fast local CPU ShotNet update after every real shot (including foul/miss feedback)."""
+    import io
+    import numpy as np
+    import torch
+    from carrom_rl import shotnet
+
+    cfg, _ = _runtime_board_config(settings)
+    real, rstats = real_training_samples(cfg=cfg, max_shots=400, max_new_corrections=6)
+    if not real:
+        return "online ShotNet skipped (no usable real shots yet)", False
+
+    n_rep = max(0, int(settings.get("online_replay_samples", 2048)))
+    if replay_pool and n_rep > 0:
+        if len(replay_pool) > n_rep:
+            rng = np.random.default_rng(int(time.time()) % 100000)
+            idx = rng.choice(len(replay_pool), size=n_rep, replace=False)
+            rep_batch = [replay_pool[int(i)] for i in idx]
+        else:
+            rep_batch = list(replay_pool)
+    else:
+        rep_batch = []
+
+    batch = rep_batch + real
+    if len(batch) < 8:
+        return f"online ShotNet waiting for data ({len(batch)}/8 rows)", False
+
+    net_path, state_path = MODELS / "shotnet.npz", MODELS / "shotnet.pt"
+    init_state = torch.load(io.BytesIO(state_path.read_bytes()), map_location="cpu", weights_only=True) if state_path.exists() else None
+    state_bytes, npz_bytes, metrics = shotnet.finetune_online(
+        batch,
+        cfg,
+        init_state=init_state,
+        epochs=max(1, int(settings.get("online_epochs", 2))),
+        lr=float(settings.get("online_lr", 5e-5)),
+        seed=int(time.time()) % 100000,
+    )
+    if not metrics["accepted"]:
+        msg = (f"online ShotNet rejected (val loss {metrics['pre_val_loss']:.3f} -> "
+               f"{metrics['post_val_loss']:.3f})")
+        log("  " + msg)
+        return msg, False
+
+    (MODELS / "last_good").mkdir(parents=True, exist_ok=True)
+    for p in (net_path, state_path):
+        if p.exists():
+            shutil.copy2(p, MODELS / "last_good" / p.name)
+    _write_atomic(state_path, state_bytes)
+    _write_atomic(net_path, npz_bytes)
+    v = bump_version(
+        "ShotNet online update",
+        online_val_loss=round(metrics["post_val_loss"], 3),
+        online_real_good=rstats["success"],
+        online_real_fouls=rstats["foul"],
+        online_real_poor=rstats["poor"],
+        online_corrected=rstats["corrected"],
+    )
+    msg = (f"online ShotNet v{v}: val {metrics['pre_val_loss']:.3f}->{metrics['post_val_loss']:.3f} "
+           f"({rstats['success']} good, {rstats['foul']} fouls, {rstats['poor']} weak, "
+           f"{rstats['corrected']} corrected + {len(rep_batch)} replay)")
+    log("  " + msg)
+    return msg, True
+
+
 def step_shotnet(settings: dict, backend) -> tuple[float, str]:
     from carrom_rl.calibration import physics_dict
-    from carrom_rl.config import load_board_config
     from carrom_rl.selfplay import merge_stats
 
-    phys = physics_dict(load_board_config())
+    cfg, extras = _runtime_board_config(settings)
+    phys = {**physics_dict(cfg), **extras}
     net_path, state_path = MODELS / "shotnet.npz", MODELS / "shotnet.pt"
     net_npz = net_path.read_bytes() if net_path.exists() else None
     state = state_path.read_bytes() if state_path.exists() else None
@@ -343,7 +620,9 @@ def step_shotnet(settings: dict, backend) -> tuple[float, str]:
     if not parts:
         return cost, "self-play failed"
     st = merge_stats([p["stats"] for p in parts])
-    real = real_success_samples()
+    real, _ = real_training_samples(cfg=cfg, max_shots=600, max_new_corrections=12)
+    if not real:
+        real = real_success_samples()
     res, train_cost = backend.train_shotnet(
         phys, state, real, int(settings["train_epochs"]), int(settings["train_max_samples"]),
     )
@@ -378,6 +657,26 @@ def upload_existing_samples(backend_name: str, backend) -> float:
     return cost
 
 
+def _recent_foul_or_miss(since_idx: int) -> bool:
+    if not SHOTS.exists():
+        return False
+    lines = [ln for ln in SHOTS.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    for ln in lines[max(0, since_idx):]:
+        try:
+            r = json.loads(ln)
+            queen_potted = bool(r.get("pre_queen")) and (r.get("post_queen") is None)
+            if r.get("foul") or (
+                int(r.get("pocketed", 0)) == 0
+                and not r.get("queen_covered")
+                and not queen_potted
+                and float(r.get("reward", 0.0)) < 0
+            ):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def main() -> int:
     parent = int(sys.argv[1]) if len(sys.argv) > 1 else None
     settings = load_settings()
@@ -387,8 +686,10 @@ def main() -> int:
     spent = 0.0
     budget = float(settings["budget_usd_per_session"])
     set_status(state="starting", backend=backend_name, spent=0.0, budget=budget)
-    log(f"learner started on {backend_label} (budget ${budget:.2f}, every {settings['learn_every_shots']} shots)")
+    log(f"learner started on {backend_label} (budget ${budget:.2f}, every {settings['learn_every_shots']} shots; "
+        f"online update every {settings.get('online_shotnet_every', 1)} shot)")
 
+    replay_pool = load_local_replay() if int(settings.get("online_shotnet_every", 1)) > 0 else []
     est_cycle = 0.08
     with backend.session():
         try:
@@ -400,52 +701,82 @@ def main() -> int:
             state = _load(STATE, {"shots_at_last_cycle": 0})
             n = count_shots()
             new = n - int(state["shots_at_last_cycle"])
+            online_every = int(settings.get("online_shotnet_every", 1))
+            last_online = int(state.get("shots_at_last_online", state.get("shots_at_last_shotnet", 0)))
+            new_online = n - last_online
+
             if settings.get("play_only"):
                 set_status(state="paused", detail="play_only=true in settings.json", spent=round(spent, 2))
-            elif new < settings["learn_every_shots"]:
-                set_status(state="idle", detail=f"next cycle in {settings['learn_every_shots'] - new} shots",
-                           spent=round(spent, 2))
-            elif spent + est_cycle > budget:
-                set_status(state="budget reached", detail=f"spent ~${spent:.2f} of ${budget:.2f} this session",
-                           spent=round(spent, 2))
             else:
-                try:
-                    log(f"cycle start ({n} shots total, {new} new)")
-                    set_status(state="physics", detail="fitting sim to your real shots")
-                    c1, msg1, physics_updated = step_physics(settings, backend)
-                    log("  " + msg1)
-                    set_status(state="noise", detail="matching planner confidence to real shots")
+                just_online = ""
+                if online_every > 0 and new_online >= online_every:
                     try:
-                        msg_n, noise_updated = step_noise()
-                    except Exception as exc:  # never let this block the cloud steps
-                        msg_n, noise_updated = f"exec noise failed: {exc}", False
-                        log("  " + msg_n)
-                    physics_updated = physics_updated or noise_updated
-                    last_sn = int(state.get("shots_at_last_shotnet", state["shots_at_last_cycle"]))
-                    shotnet_every = int(settings.get("shotnet_every_shots", 100))
-                    if should_run_shotnet(physics_updated, n, last_sn, shotnet_every):
-                        set_status(state="self-play", detail=f"ShotNet self-play + training on {backend_label}",
-                                   last_physics=msg1)
-                        c2, msg2 = step_shotnet(settings, backend)
-                        log("  " + msg2)
-                        state["shots_at_last_shotnet"] = n
-                    else:
-                        rem = max(1, shotnet_every - (n - last_sn))
-                        c2 = 0.0
-                        msg2 = f"ShotNet skipped (physics unchanged; next in {rem} shots)"
-                        log("  " + msg2)
-                    spent += c1 + c2
-                    est_cycle = max(0.03, c1 + c2)
-                    state["shots_at_last_cycle"] = n
-                    _write_atomic(STATE, json.dumps(state).encode("utf-8"))
-                    set_status(state="idle", spent=round(spent, 2), last_physics=msg1, last_shotnet=msg2,
-                               detail=f"cycle done (~${c1 + c2:.2f}); next in {settings['learn_every_shots']} shots")
-                    log(f"cycle done, cost ~${c1 + c2:.2f}, session ~${spent:.2f}")
-                except Exception as exc:
-                    log("cycle failed: " + "".join(traceback.format_exception(exc))[-1500:])
-                    set_status(state="error", detail=str(exc)[:200])
-                    time.sleep(60)
-            time.sleep(15)
+                        set_status(state="online", detail="updating ShotNet from latest shot", spent=round(spent, 2))
+                        msg_o, _ = step_shotnet_online(settings, replay_pool)
+                        just_online = msg_o[:90]
+                        state["shots_at_last_online"] = n
+                        last_noise = int(state.get("shots_at_last_noise", state["shots_at_last_cycle"]))
+                        if new < settings["learn_every_shots"] and (n - last_noise) >= 10 and _recent_foul_or_miss(last_noise):
+                            set_status(state="noise", detail="checking execution noise after foul/miss", spent=round(spent, 2))
+                            try:
+                                step_noise(settings)
+                            except Exception as exc_n:
+                                log(f"  [noise] immediate check failed: {exc_n}")
+                            state["shots_at_last_noise"] = n
+                        _write_atomic(STATE, json.dumps(state).encode("utf-8"))
+                        set_status(state="idle", last_online=msg_o[:120], detail=msg_o[:120], spent=round(spent, 2))
+                    except Exception as exc_o:
+                        log("online update failed: " + "".join(traceback.format_exception(exc_o))[-800:])
+                        state["shots_at_last_online"] = n
+                        _write_atomic(STATE, json.dumps(state).encode("utf-8"))
+
+                if new < settings["learn_every_shots"]:
+                    nxt_msg = f"next cycle in {settings['learn_every_shots'] - new} shots"
+                    detail_msg = f"{just_online} | {nxt_msg}" if just_online else nxt_msg
+                    set_status(state="idle", detail=detail_msg[:120], spent=round(spent, 2))
+                elif spent + est_cycle > budget:
+                    set_status(state="budget reached", detail=f"spent ~${spent:.2f} of ${budget:.2f} this session",
+                               spent=round(spent, 2))
+                else:
+                    try:
+                        log(f"cycle start ({n} shots total, {new} new)")
+                        set_status(state="physics", detail="fitting sim to your real shots")
+                        c1, msg1, physics_updated = step_physics(settings, backend)
+                        log("  " + msg1)
+                        set_status(state="noise", detail="matching planner confidence to real shots")
+                        try:
+                            msg_n, noise_updated = step_noise(settings)
+                        except Exception as exc:  # never let this block the cloud steps
+                            msg_n, noise_updated = f"exec noise failed: {exc}", False
+                            log("  " + msg_n)
+                        state["shots_at_last_noise"] = n
+                        physics_updated = physics_updated or noise_updated
+                        last_sn = int(state.get("shots_at_last_shotnet", state["shots_at_last_cycle"]))
+                        shotnet_every = int(settings.get("shotnet_every_shots", 100))
+                        if should_run_shotnet(physics_updated, n, last_sn, shotnet_every):
+                            set_status(state="self-play", detail=f"ShotNet self-play + training on {backend_label}",
+                                       last_physics=msg1)
+                            c2, msg2 = step_shotnet(settings, backend)
+                            log("  " + msg2)
+                            state["shots_at_last_shotnet"] = n
+                            state["shots_at_last_online"] = n
+                        else:
+                            rem = max(1, shotnet_every - (n - last_sn))
+                            c2 = 0.0
+                            msg2 = f"ShotNet skipped (physics unchanged; next in {rem} shots)"
+                            log("  " + msg2)
+                        spent += c1 + c2
+                        est_cycle = max(0.03, c1 + c2)
+                        state["shots_at_last_cycle"] = n
+                        _write_atomic(STATE, json.dumps(state).encode("utf-8"))
+                        set_status(state="idle", spent=round(spent, 2), last_physics=msg1, last_shotnet=msg2,
+                                   detail=f"cycle done (~${c1 + c2:.2f}); next in {settings['learn_every_shots']} shots")
+                        log(f"cycle done, cost ~${c1 + c2:.2f}, session ~${spent:.2f}")
+                    except Exception as exc:
+                        log("cycle failed: " + "".join(traceback.format_exception(exc))[-1500:])
+                        set_status(state="error", detail=str(exc)[:200])
+                        time.sleep(60)
+            time.sleep(2.0 if online_every > 0 else 15.0)
     log("learner stopped (play.py exited)")
     return 0
 

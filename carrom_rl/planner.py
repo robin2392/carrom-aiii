@@ -480,7 +480,7 @@ def _eval_chunk(payload: tuple) -> list[tuple[float, float, float]]:
     return out
 
 
-def snap_striker(cfg: BoardConfig, board: Board, act: np.ndarray, margin: float = 0.006) -> np.ndarray:
+def snap_striker(cfg: BoardConfig, board: Board, act: np.ndarray, margin: float = 0.011) -> np.ndarray:
     """Move the striker spot off any coin it would overlap (plus a safety margin).
 
     The sim silently slides an overlapping striker to the nearest free spot, but the real game
@@ -868,6 +868,15 @@ class ShotPlanner:
 
         lk_samples = min(64, self.lookahead_samples)
         rep_vals = self._quick_values_batch(rep_boards, n_samples=lk_samples)
+        if self.net is not None and rep_boards:
+            try:
+                nv = np.clip(
+                    self.net.values([(b.own, b.opp, b.queen, b.must_cover) for b in rep_boards]),
+                    -15.0, 30.0,
+                )
+                rep_vals = [0.85 * float(rv) + 0.15 * float(nvi) for rv, nvi in zip(rep_vals, nv)]
+            except Exception:
+                pass
         best, best_v, info = pool[0], -1e9, {}
         for i, o, pts, p_cont, my_idx, op_idx, open_drift in cand_specs:
             v_my = (rep_vals[my_idx] + 0.5 * open_drift) if my_idx is not None else 0.0
@@ -1169,6 +1178,119 @@ def predict_post_board(
     post = [(float(w.pos[i, 0]), float(w.pos[i, 1])) for i in own_idx if w.active[i]]
     post_q = (float(w.pos[q_idx, 0]), float(w.pos[q_idx, 1])) if (q_idx is not None and w.active[q_idx]) else None
     return post, post_q, bool(res.striker_pocketed)
+
+
+def find_counterfactual_safe_shot(
+    cfg: BoardConfig,
+    board: Board,
+    bad_action: Sequence[float],
+    opp_penalty: float = 8.0,
+    reward_cfg: RewardConfig | None = None,
+) -> list[float] | None:
+    """Search for a safe non-foul alternative action away from `bad_action` on a failed/foul real board."""
+    from dataclasses import replace
+
+    if not board.own and board.queen is None:
+        return None
+    bad = np.asarray(bad_action, dtype=np.float32).reshape(3)
+    b_bad, ang_bad, p_bad = decode_action(bad, cfg)
+    rc = reward_cfg or RewardConfig()
+    strict_rc = replace(rc, striker_foul=min(float(rc.striker_foul), -25.0))
+    strict_cfg = replace(
+        cfg,
+        exec_noise_pos=max(0.006, 1.5 * float(cfg.exec_noise_pos)),
+        exec_noise_angle=max(0.008, 1.5 * float(cfg.exec_noise_angle)),
+        exec_noise_power=max(0.025, 1.5 * float(cfg.exec_noise_power)),
+    )
+    pl = ShotPlanner(
+        strict_cfg, n_candidates=24, n_wide=48, refine_rounds=1, n_elite=6,
+        refine_per_elite=6, n_final=6, n_rollouts=6, workers=1,
+        opp_penalty=opp_penalty, reward_cfg=strict_rc, lookahead_k=0, seed=7,
+    )
+    try:
+        obs = encode_board_state(strict_cfg, None, board.queen, board.own, board.must_cover)
+        base_act, _ = compute_prior_and_features(obs, strict_cfg, blocker_pucks=list(board.opp) or None)
+        acts, _ = pl._candidates(base_act, board, needs_split=pl._needs_split(board))
+        acts.extend(pl._wide_samples(48))
+        acts = [snap_striker(strict_cfg, board, a) for a in acts]
+        filtered = []
+        for a in acts:
+            b, ang, p = decode_action(a, strict_cfg)
+            da = abs(((ang - ang_bad + math.pi) % (2 * math.pi)) - math.pi)
+            if abs(b - b_bad) < 0.06 and da < 0.10 and abs(p - p_bad) < 0.15:
+                continue
+            filtered.append(a)
+        if not filtered:
+            return None
+        noises = [(0.0, 0.0, 0.0)] + [
+            tuple(float(pl.rng.normal(0.0, s)) for s in strict_cfg.exec_noise) for _ in range(7)
+        ]
+        res = pl._evaluate(board, filtered, noises, use_value=False, prefer_accurate=True)
+        best_i = max(range(len(filtered)), key=lambda i: float(res[i][0]) - 20.0 * float(res[i][2]))
+        sc, _, foul_p = res[best_i]
+        if foul_p <= 0.05 and sc > 0.0:
+            return [round(float(v), 5) for v in filtered[best_i]]
+        return None
+    finally:
+        pl.close()
+
+
+def reaim_from_striker(
+    cfg: BoardConfig,
+    board: Board,
+    actual_b_pos: float,
+    orig_act: Sequence[float] | None = None,
+    opp_penalty: float = 6.0,
+    reward_cfg: RewardConfig | None = None,
+) -> tuple[np.ndarray, float, float, float] | None:
+    """Fast (<0.1s) fallback when the game's slider stops slightly off target: re-aim from `actual_b_pos`."""
+    if not board.own and board.queen is None:
+        return None
+    rc = reward_cfg or RewardConfig()
+    b_pos = float(np.clip(actual_b_pos, 0.0, 1.0))
+    sx = float(cfg.baseline_x_from_pos(b_pos))
+    base_y = float(cfg.baseline_y)
+    ghost_off = float(cfg.coin_radius + cfg.striker_radius)
+    pockets = cfg.pocket_centers
+
+    cands: list[np.ndarray] = []
+    if orig_act is not None:
+        _, ang0, pwr0 = decode_action(np.asarray(orig_act, dtype=np.float32), cfg)
+        for da in (0.0, -0.03, 0.03, -0.07, 0.07, -0.13, 0.13, -0.22, 0.22):
+            for pw in (float(pwr0), 0.975):
+                cands.append(encode_action(b_pos, float(ang0) + da, pw))
+
+    targets = list(board.own) if (board.must_cover or board.queen is None) else ([board.queen] + list(board.own))
+    for tx, ty in targets:
+        for k in range(4):
+            pkx, pky = float(pockets[k, 0]), float(pockets[k, 1])
+            dxp, dyp = pkx - tx, pky - ty
+            dp = math.hypot(dxp, dyp)
+            if dp < 1e-5:
+                continue
+            gx, gy = tx - (dxp / dp) * ghost_off, ty - (dyp / dp) * ghost_off
+            vsx, vsy = gx - sx, gy - base_y
+            ds = math.hypot(vsx, vsy)
+            if ds < 1e-5 or vsy <= 0.0 or (vsx * dxp + vsy * dyp) / (ds * dp) < 0.15:
+                continue
+            ang_g = math.atan2(vsy, vsx)
+            for da in (0.0, -0.03, 0.03):
+                for pw in (0.72, 0.88, 0.975):
+                    cands.append(encode_action(b_pos, ang_g + da, pw))
+
+    for ang_s in np.linspace(0.18, math.pi - 0.18, 16):
+        for pw in (0.72, 0.975):
+            cands.append(encode_action(b_pos, float(ang_s), pw))
+
+    det = _eval_chunk((cfg, board, cands, [(0.0, 0.0, 0.0)], rc, opp_penalty, None, 0.0, False))
+    top_idx = sorted(range(len(cands)), key=lambda i: float(det[i][0]) - 20.0 * float(det[i][2]), reverse=True)[:6]
+    rng = np.random.default_rng(11)
+    noises = [(0.0, 0.0, 0.0)] + [tuple(float(rng.normal(0.0, s)) for s in cfg.exec_noise) for _ in range(4)]
+    top_acts = [cands[i] for i in top_idx]
+    robust = _eval_chunk((cfg, board, top_acts, noises, rc, opp_penalty, None, 0.0, False))
+    best_i = max(range(len(top_acts)), key=lambda i: float(robust[i][0]) - 20.0 * float(robust[i][2]))
+    sc, pots, foul_p = robust[best_i]
+    return top_acts[best_i], float(sc), float(pots), float(foul_p)
 
 
 def board_distance(a: Sequence[Point], b: Sequence[Point], cap: float = 0.12) -> float:

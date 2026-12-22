@@ -65,7 +65,7 @@ class AdbBridge:
         self.adb_path = adb_path or self._find_adb()
         self.serial = serial or self._detect_device()
         self._capture_mode = "raw"
-        self._supports_motionevent = True
+        self._supports_motionevent: bool | None = None
         self._evdev: dict | None = None
         self._evdev_checked = False
         self._evdev_tid = 100
@@ -165,6 +165,17 @@ class AdbBridge:
         if self.touch is not None:
             self.touch.close()
             self.touch = None
+
+    def _motionevent_available(self) -> bool:
+        if self._supports_motionevent is not None:
+            return self._supports_motionevent
+        try:
+            res = _run_adb(self._base_cmd() + ["shell", "getprop", "ro.build.version.sdk"], ADB_INPUT_TIMEOUT_S)
+            sdk_txt = res.stdout.decode("utf-8", errors="replace").strip()
+            self._supports_motionevent = int(sdk_txt) >= 29 if sdk_txt.isdigit() else True
+        except Exception:
+            self._supports_motionevent = True
+        return self._supports_motionevent
 
     @staticmethod
     def _motionevent_ok(res: subprocess.CompletedProcess) -> bool:
@@ -350,7 +361,7 @@ class AdbBridge:
         self.last_touch_backend = "adb"
         ix1, iy1 = int(round(x1)), int(round(y1))
         ix2, iy2 = int(round(x2)), int(round(y2))
-        if self._supports_motionevent and hold_ms > 0:
+        if hold_ms > 0 and self._motionevent_available():
             steps = max(5, min(10, int(duration_ms // 45)))
             step_s = max(0.012, (duration_ms / 1000.0 - 0.03 * steps) / steps)
             parts = [f"input motionevent DOWN {ix1} {iy1}"]
@@ -383,7 +394,7 @@ class AdbBridge:
         if not pts:
             return
         ip = [(int(round(x)), int(round(y))) for x, y in pts]
-        if self._supports_motionevent:
+        if self._motionevent_available():
             parts = [f"input motionevent DOWN {ip[0][0]} {ip[0][1]}"]
             for x, y in ip[1:]:
                 parts.append(f"sleep {step_s:.3f}")

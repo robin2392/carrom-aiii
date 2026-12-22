@@ -41,9 +41,9 @@ from carrom_rl.learner import DATA, MODELS, SHOTS, STATUS, VERSION, load_setting
 from carrom_rl.memory_bridge import (EMU_CONFIG, LEGACY_DEVICE, GameMemory, emu_device_key, on_board,
                                      emulator_serial, ensure_frida_server, load_emu_config,
                                      save_emu_config)
-from carrom_rl.planner import Board, ShotPlanner, lookahead_kwargs
+from carrom_rl.planner import Board, ShotPlanner, lookahead_kwargs, reaim_from_striker
 from carrom_rl.physics import PieceType
-from carrom_rl.state_encoder import compute_vision_reward, decode_action
+from carrom_rl.state_encoder import compute_vision_reward, decode_action, encode_action
 
 CAPTURES = DATA / "emu_captures"
 LAUNCHES = DATA / "emu_launches.jsonl"
@@ -153,6 +153,10 @@ class EmuBot:
         self.ecfg = load_emu_config(self.device_key)
         self.gm.x_sign = -1.0 if float(self.ecfg.get("x_sign", 1.0)) < 0 else 1.0
         self.screen = Screen(w, h, float(self.ecfg.get("x_sign", 0.0)) or 1.0)
+        # Warm evdev touch capability once at startup so Shot 1's slider move has zero probe overhead.
+        if self.adb.touch is None:
+            self.adb._evdev_probe()
+            self.adb._motionevent_available()
         self.calibrated = "x_sign" in self.ecfg and "knob_k" in self.ecfg
         self.table = self.ecfg.get("table", "delhi_lounge")
         self.striker_v_max = float(self.ecfg.get("striker_v_max", STRIKER_MIN_SPEED + STRIKER_BASE_SPAN))
@@ -510,6 +514,7 @@ class EmuBot:
         y1 = self.screen.slider_y[side]
         st = None
         stuck = 0
+        moved_any = False
         for it in range(tries):
             s = self.gm.state()
             _, st = self.active_side(s) if s else (None, None)
@@ -533,7 +538,7 @@ class EmuBot:
                 n = max(3, int(math.ceil(abs(tgt - cur) / 20.0)))
                 pts += [(cur + (tgt - cur) * (i / n), y1) for i in range(1, n + 1)]
                 cur = tgt
-            self.adb.drag_path(pts, step_s=0.02, hold_ms=150)
+            self.adb.drag_path(pts, step_s=0.02, hold_ms=95)
             st2, last, same = None, None, 0
             for _ in range(40):                            # wait until the striker stops sliding
                 time.sleep(0.04)
@@ -547,10 +552,15 @@ class EmuBot:
                     break
             if st2 is None:
                 return None
-            stuck = stuck + 1 if abs(st2.x - st.x) < 0.02 else 0
+            moved = abs(st2.x - st.x)
+            if moved >= 0.02:
+                moved_any = True
+            stuck = stuck + 1 if moved < 0.02 else 0
             st = st2
-            if stuck >= 2:                                 # at the slider's end stop
+            if stuck >= 2 or (moved < 0.02 and moved_any): # blocked by coin or slider end-stop
                 break
+            if moved < 0.02 and it == 0:                   # turn-start animation/lock may still be releasing
+                time.sleep(0.35)
         if st is not None and abs(st.x - target_x) >= max(tol, 0.25):
             print(f"  [Slider] striker {st.x - target_x:+.2f} units off target", flush=True)
         return None if st is None else st.x
@@ -656,24 +666,50 @@ class EmuBot:
         save_emu_config(self.ecfg, self.device_key)
 
     # ------------------------------------------------------------------ one shot
-    def shoot(self, side: int, act) -> dict | None:
+    def shoot(self, side: int, act, board: Board | None = None) -> dict | None:
         b_pos, angle, power = act
+        act_exec = (float(b_pos), float(angle), float(power))
         target_x_canon = self.cfg.baseline_x_from_pos(b_pos)          # player frame
         cx = target_x_canon if side == 0 else 1.0 - target_x_canon
         target_x = self.screen.x_sign * (cx - 0.5) * GS
         actual_x = self.move_striker(side, target_x)
         if actual_x is None:
             return None
-        if abs(actual_x - target_x) > 0.5:
-            print(f"  [Skip] striker off target ({actual_x - target_x:+.2f}); resyncing table", flush=True)
-            self.select_live_tl()
-            return None
-        time.sleep(0.05)                                             # let UI finish slider release before aiming
         s = self.gm.state()
         now_side, st = self.active_side(s) if s else (None, None)
         if st is None or now_side != side:
-            print(f"  [Skip] the turn changed before the swipe (turn timer?) -> re-planning", flush=True)
+            print("  [Skip] the turn changed before the swipe (turn timer?) -> re-planning", flush=True)
             return None
+        if abs(actual_x - target_x) > 0.5:
+            reaimed = None
+            if board is not None and abs(actual_x - target_x) <= 6.0:
+                cx_act = self.screen.x_sign * actual_x / GS + 0.5
+                b_canon = cx_act if side == 0 else 1.0 - cx_act
+                b_actual = float(np.clip(self.cfg.pos_from_baseline_x(b_canon), 0.0, 1.0))
+                res = reaim_from_striker(
+                    self.cfg, board, b_actual,
+                    orig_act=encode_action(float(b_pos), float(angle), float(power)),
+                    reward_cfg=self.reward_cfg,
+                )
+                if res is not None:
+                    ra_act, r_sc, r_pots, r_foul = res
+                    if r_foul <= 0.18 and (r_sc > 0.0 or abs(actual_x - target_x) <= 3.0):
+                        act_exec = tuple(float(v) for v in decode_action(ra_act, self.cfg))
+                        b_pos, angle, power = act_exec
+                        reaimed = (r_sc, r_pots)
+            if reaimed is None:
+                print(f"  [Skip] striker off target ({actual_x - target_x:+.2f}); resyncing table", flush=True)
+                self.select_live_tl()
+                return None
+            print(f"  [Slider] striker {actual_x - target_x:+.2f} -> re-aimed from {actual_x:+.2f} "
+                  f"(expects {reaimed[1]:.2f} pots, score {reaimed[0]:+.1f})", flush=True)
+        else:
+            time.sleep(0.05)                                         # let UI finish slider release before aiming
+            s = self.gm.state()
+            now_side, st = self.active_side(s) if s else (None, None)
+            if st is None or now_side != side:
+                print(f"  [Skip] the turn changed before the swipe (turn timer?) -> re-planning", flush=True)
+                return None
         ox, oy = self.ecfg.get("touch_offset", [0.0, 0.0])           # learned touch offset (see refit_aim)
         gx, gy = self.from_player_dir(side, angle)
         full_ring = float(power) >= FULL_POWER_THRESHOLD
@@ -712,7 +748,8 @@ class EmuBot:
             cap = self.gm.wait_capture(timeout_s=16.0)
         return {"striker_x_game": st.x, "striker_target": target_x, "pull_px": pull, "p_target": p_target,
                 "full_ring": full_ring, "capture": cap, "aim_bias_used": 0.0,
-                "touch_offset": [float(ox), float(oy)], "swipe": [sx, sy, ex, ey]}
+                "touch_offset": [float(ox), float(oy)], "swipe": [sx, sy, ex, ey],
+                "act_executed": act_exec}
 
     def should_play_side(self, side: int) -> bool:
         return self.both_sides or side == self.bot_side
@@ -1025,10 +1062,11 @@ class EmuBot:
             print(f"[Shot {shot_num} | {'bottom' if side == 0 else 'top'}] own={len(own)} opp={len(opp)} "
                   f"queen={queen is not None}{' cover!' if board.must_cover else ''} -> {plan.shot_type} "
                   f"(expects {plan.expected_pocketed:.2f} pots, {plan.seconds:.1f}s)", flush=True)
-            ex = self.shoot(side, act)
+            ex = self.shoot(side, act, board=board)
             if ex is None:
                 print("  [Skip] striker not ready", flush=True)
                 continue
+            act = ex.get("act_executed", act)
             cap = ex["capture"]
             if not cap or not cap.get("started") or not cap.get("launch"):
                 print("  [Skip] the swipe did not fire a shot; retrying", flush=True)

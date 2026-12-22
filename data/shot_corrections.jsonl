@@ -1,0 +1,61 @@
+{"key": "1797868842.74|0|1.0041", "safe_action": [-0.0, 0.45496, 0.66667], "foul": false, "reward": -0.5}
+{"key": "1797868993.45|0|0.9096", "safe_action": null, "foul": false, "reward": -0.5}
+{"key": "1797869130.62|0|2.8628", "safe_action": [-0.3, 0.39219, 0.96667], "foul": false, "reward": -0.5}
+{"key": "1797869320.76|0|0.6158", "safe_action": [-0.999, 0.42445, 0.95556], "foul": false, "reward": -0.5}
+{"key": "1797869409.76|0|2.6743", "safe_action": [0.3, 0.53762, 0.96667], "foul": false, "reward": -0.5}
+{"key": "1797869588.12|0|1.0076", "safe_action": null, "foul": false, "reward": -0.5}
+{"key": "1797869608.97|0|1.1890", "safe_action": [0.999, 0.63754, 0.80013], "foul": true, "reward": -16.0}
+{"key": "1797869726.65|0|1.9936", "safe_action": [-0.0, 0.61719, 0.94444], "foul": false, "reward": -0.5}
+{"key": "1797869746.94|0|1.4813", "safe_action": [0.99632, 0.61211, 0.96034], "foul": false, "reward": -0.5}
+{"key": "1797870461.03|0|2.6959", "safe_action": [0.60411, 0.20503, 0.93248], "foul": false, "reward": -0.5}
+{"key": "1797870513.55|0|1.2339", "safe_action": [0.47151, 0.24977, 0.94084], "foul": false, "reward": -1.0}
+{"key": "1797870527.37|0|0.5372", "safe_action": [0.01601, 0.20746, 0.68187], "foul": false, "reward": -0.5}
+{"key": "1797870792.30|0|1.7624", "safe_action": [-0.16, 0.53422, 0.96667], "foul": false, "reward": -0.5}
+{"key": "1797871031.25|0|1.3261", "safe_action": [-0.16, 0.53422, 0.96667], "foul": false, "reward": -0.5}
+{"key": "1797871066.81|0|0.9386", "safe_action": [-0.999, 0.2963, 0.94444], "foul": false, "reward": -0.5}
+{"key": "1797871484.97|0|1.0235", "safe_action": [0.999, 0.59165, 0.95556], "foul": false, "reward": -0.5}
+{"key": "1797871530.70|0|2.4900", "safe_action": null, "foul": false, "reward": -0.5}
+{"key": "1797871649.38|0|1.8907", "safe_action": null, "foul": false, "reward": -0.5}
+{"key": "1797910790.61|0|1.0547", "safe_action": [-0.999, 0.33754, 0.88296], "foul": false, "reward": -0.5}
+{"key": "1797910731.52|1|1.4515", "safe_action": [0.95337, 0.32792, 0.40979], "foul": false, "reward": -0.5}
+{"key": "1797910663.12|0|1.6884", "safe_action": [-0.6, 0.35988, 0.96667], "foul": false, "reward": -0.5}
+{"key": "1797909737.06|0|1.2993", "safe_action": [0.47911, 0.49475, 0.77248], "foul": true, "reward": -16.0}
+{"key": "1797909674.57|0|1.1878", "safe_action": [-0.999, 0.42622, 0.87246], "foul": false, "reward": -0.5}
+{"key": "1797909568.11|0|1.2323", "safe_action": [-0.99647, 0.32246, 0.83341], "foul": false, "reward": -0.5}
+{"key": "1797909517.11|0|1.4428", "safe_action": [-0.6, 0.33086, 0.8], "foul": false, "reward": -0.5}
+{"key": "1797909172.46|0|2.2760", "safe_action": [0.96187, 0.68601, 0.84182], "foul": false, "reward": -0.5}
+{"key": "1797909041.63|0|1.3254", "safe_action": null, "foul": false, "reward": -0.5}
+{"key": "1797907275.31|0|2.0123", "safe_action": [-0.999, 0.46064, 0.96405], "foul": false, "reward": -0.5}
+{"key": "1797907150.45|0|1.5910", "safe_action": [0.0, 0.57303, 0.96667], "foul": false, "reward": -0.5}
+{"key": "1797900403.08|0|1.0662", "safe_action": [-0.61464, 0.57924, 0.96448], "foul": false, "reward": -0.5}
+{"key": "1797899432.45|0|2.0912", "safe_action": [0.5, 0.51372, 0.94444], "foul": false, "reward": -0.5}
+{"key": "1797899295.32|0|0.9453", "safe_action": [-0.0, 0.34763, 0.42464], "foul": false, "reward": -0.5}
+{"key": "1797899258.78|0|1.5287", "safe_action": [0.5, 0.67354, 0.94444], "foul": false, "reward": -0.5}
+{"key": "1797899071.14|0|1.2478", "safe_action": [-0.50564, 0.35916, 0.9759], "foul": false, "reward": -0.5}
+{"key": "1797898845.10|0|1.7487", "safe_action": null, "foul": false, "reward": -1.0}
+{"key": "1797898676.29|0|1.3529", "safe_action": [-0.67714, 0.32575, 0.48448], "foul": false, "reward": -0.5}
+{"key": "1797898551.82|0|2.6984", "safe_action": null, "foul": false, "reward": -1.0}
+{"key": "1797898305.33|0|1.2852", "safe_action": [-0.999, 0.3587, 0.84548], "foul": false, "reward": -0.5}
+{"key": "1797898197.09|0|2.4011", "safe_action": [0.22863, 0.67309, 0.38973], "foul": false, "reward": -0.5}
+{"key": "1797896863.38|0|2.2771", "safe_action": [0.9836, 0.76918, 0.67523], "foul": false, "reward": -0.5}
+{"key": "1797896854.18|0|2.0165", "safe_action": [0.88536, 0.54303, 0.56448], "foul": false, "reward": -0.5}
+{"key": "1797896634.28|0|2.0563", "safe_action": [-0.0, 0.44834, 0.94444], "foul": false, "reward": -0.5}
+{"key": "1797896398.21|0|1.6638", "safe_action": [0.999, 0.60912, 0.8236], "foul": false, "reward": -0.5}
+{"key": "1797876671.75|0|1.1314", "safe_action": [0.60411, 0.20503, 0.93248], "foul": false, "reward": -0.5}
+{"key": "1797876504.05|0|1.2974", "safe_action": null, "foul": false, "reward": -0.5}
+{"key": "1797876344.92|0|1.4402", "safe_action": null, "foul": false, "reward": -1.0}
+{"key": "1797876184.09|0|1.1754", "safe_action": null, "foul": false, "reward": -0.5}
+{"key": "1797876074.55|0|0.7504", "safe_action": [-0.6, 0.33086, 0.96667], "foul": false, "reward": -0.5}
+{"key": "1797875991.07|0|2.5444", "safe_action": [3e-05, 0.70289, 0.63296], "foul": false, "reward": -0.5}
+{"key": "1797875737.56|0|1.0444", "safe_action": [0.6, 0.69537, 0.8], "foul": false, "reward": -0.5}
+{"key": "1797875707.47|0|2.3248", "safe_action": [0.3, 0.60781, 0.96667], "foul": false, "reward": -1.0}
+{"key": "1797875339.03|0|1.5342", "safe_action": [0.999, 0.60467, 0.85707], "foul": false, "reward": -0.5}
+{"key": "1797875311.52|0|0.2282", "safe_action": [0.6, 0.60837, 0.96667], "foul": false, "reward": -0.5}
+{"key": "1797875125.98|0|2.1187", "safe_action": null, "foul": false, "reward": -0.5}
+{"key": "1797874963.55|0|1.8256", "safe_action": null, "foul": false, "reward": -0.5}
+{"key": "1797874775.90|0|1.4810", "safe_action": [0.16, 0.46578, 0.96667], "foul": false, "reward": -0.5}
+{"key": "1797912232.22|0|1.8067", "safe_action": [-0.11464, 0.2171, 0.16448], "foul": false, "reward": -0.5}
+{"key": "1797912265.42|0|1.2954", "safe_action": null, "foul": false, "reward": -0.5}
+{"key": "1797912447.30|0|0.8076", "safe_action": [-0.24, 0.23037, 0.94444], "foul": false, "reward": -0.5}
+{"key": "1797912659.90|0|1.8454", "safe_action": [0.50003, 0.81089, 0.935], "foul": false, "reward": -0.5}
+{"key": "1797951602.40|0|0.6666", "safe_action": [-0.5294, 0.28746, 0.83323], "foul": false, "reward": -0.5}

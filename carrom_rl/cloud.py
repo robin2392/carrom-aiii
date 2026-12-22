@@ -27,9 +27,13 @@ image = (
 
 def _cfg(physics: dict):
     from dataclasses import fields, replace
+    import os
 
     from carrom_rl.config import BoardConfig
 
+    for key in ("CARROM_GAME_TABLE", "CARROM_STRIKER_MAX_SPEED", "CARROM_POWER_OFFSET", "CARROM_POWER_SCALE"):
+        if key in physics and physics[key] is not None:
+            os.environ[key] = str(physics[key])
     valid = {f.name for f in fields(BoardConfig)}
     return replace(BoardConfig(), **{k: float(v) for k, v in physics.items() if k in valid})
 

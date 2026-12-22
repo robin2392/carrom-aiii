@@ -605,6 +605,172 @@ def test_evdev_drag_start_hold_warmup_and_nonboard_no_flip():
     finally:
         pl2.close()
 
+    # 5. Blocked/offset slider (-1.56 units off target) re-aims cleanly at actual_x instead of skipping turn.
+    from carrom_rl.config import RewardConfig
+    from carrom_rl.planner import Board, reaim_from_striker
+
+    bd_off = Board(own=[(0.82, 0.82)], opp=[(0.25, 0.30)], queen=None, must_cover=False)
+    b_actual = 0.56
+    re_res = reaim_from_striker(cfg, bd_off, b_actual)
+    assert re_res is not None and re_res[1] > 0.0 and re_res[2] > 0.5 and re_res[3] < 0.05, re_res
+
+    swipes = []
+    bot2 = EmuBot.__new__(EmuBot)
+    bot2.cfg = cfg
+    bot2.ecfg = {"touch_offset": [0.0, 0.0]}
+    bot2.screen = sc
+    bot2.striker_v_max = 264.0
+    bot2.reward_cfg = RewardConfig()
+    actual_game_x = (b_canon := cfg.baseline_x_from_pos(b_actual)) and (b_canon - 0.5) * 74.0
+    bot2.move_striker = lambda side, tx: actual_game_x
+    bot2.pull_for_power = lambda p, full_ring=False: 160.0
+    bot2.gm = SimpleNamespace(
+        state=lambda: {"strikers": [SimpleNamespace(x=actual_game_x, y=-BASELINE_Y, moving=False)], "pucks": []},
+        start_capture=lambda **kw: None,
+        wait_capture=lambda **kw: {"started": True, "launch": {"x": actual_game_x, "y": -BASELINE_Y, "vx": 0.0, "vy": 120.0}},
+    )
+    bot2.adb = SimpleNamespace(swipe=lambda sx, sy, ex, ey, **kw: swipes.append((sx, sy, ex, ey)))
+    ex = EmuBot.shoot(bot2, 0, (0.68, 0.90, 0.80), board=bd_off)
+    assert ex is not None and len(swipes) == 1
+    assert abs(ex["act_executed"][0] - b_actual) < 1e-4 and abs(ex["act_executed"][1] - 0.90) > 1e-3, ex
+
+
+def test_per_shot_online_training_and_foul_learning():
+    import io
+    import tempfile
+    from pathlib import Path
+    import torch
+    from carrom_rl import exec_noise, learner, shotnet
+    from carrom_rl.config import load_board_config
+    from carrom_rl.emu_play import emu_board_config
+    from carrom_rl.planner import Board, find_counterfactual_safe_shot
+    from carrom_rl.state_encoder import encode_action
+
+    cfg = emu_board_config(load_board_config(), "delhi_lounge")
+
+    # 1. ShotNet online fine-tune lowers foul density, learns negative real values, and guards acceptance.
+    model = shotnet.build_torch_model()
+    init_state = model.state_dict()
+    foul_act = [-0.50, 0.45, 0.92]
+    safe_act = [0.35, 0.42, 0.55]
+    bd_foul = {"own": [[0.84, 0.84]], "opp": [[0.25, 0.72]], "queen": None, "must_cover": False}
+    bd_safe = {"own": [[0.75, 0.78]], "opp": [[0.25, 0.72]], "queen": None, "must_cover": False}
+
+    # Measure pre-update log-prob of the foul action on bd_foul
+    p_f, m_f, g_f = shotnet.encode(cfg, [(0.84, 0.84)], [(0.25, 0.72)], None, False)
+    with torch.no_grad():
+        lg0, mu0, ls0, _ = model(torch.as_tensor(p_f[None]), torch.as_tensor(m_f[None]), torch.as_tensor(g_f[None]))
+        ll_before = float(shotnet.mdn_log_prob(lg0, mu0, ls0, torch.as_tensor([foul_act], dtype=torch.float32))[0])
+
+    # Pre-train 10 steps on foul_act slightly so it starts with high density, then verify online correction pushes it down.
+    batch_warm = [{**bd_foul, "targets": [foul_act], "target_w": [1.0], "value": 5.0, "weight": 2.0}] * 12
+    warm_model, _ = shotnet.train(batch_warm, cfg, init_state=init_state, epochs=12, lr=3e-3, log=lambda m: None)
+    with torch.no_grad():
+        lg_w, mu_w, ls_w, _ = warm_model(torch.as_tensor(p_f[None]), torch.as_tensor(m_f[None]), torch.as_tensor(g_f[None]))
+        ll_warm = float(shotnet.mdn_log_prob(lg_w, mu_w, ls_w, torch.as_tensor([foul_act], dtype=torch.float32))[0])
+    assert ll_warm >= ll_before - 1.0
+
+    online_samples = (
+        [{**bd_foul, "targets": [safe_act], "target_w": [1.0], "neg_actions": [foul_act], "neg_weight": 4.0, "value": -16.0, "weight": 2.5}] * 10
+        + [{**bd_safe, "targets": [safe_act], "target_w": [1.0], "value": 10.0, "weight": 3.0}] * 10
+    )
+    st_bytes, npz_bytes, metrics = shotnet.finetune_online(
+        online_samples, cfg, init_state=warm_model.state_dict(), epochs=8, lr=3e-3, neg_coef=0.5, seed=0
+    )
+    assert metrics["rows"] == 20 and len(npz_bytes) > 0
+    post_sd = torch.load(io.BytesIO(st_bytes), map_location="cpu", weights_only=True)
+    post_model = shotnet.build_torch_model()
+    post_model.load_state_dict(post_sd)
+    with torch.no_grad():
+        lg_p, mu_p, ls_p, v_p = post_model(torch.as_tensor(p_f[None]), torch.as_tensor(m_f[None]), torch.as_tensor(g_f[None]))
+        ll_after = float(shotnet.mdn_log_prob(lg_p, mu_p, ls_p, torch.as_tensor([foul_act], dtype=torch.float32))[0])
+        assert ll_after < ll_warm, (ll_warm, ll_after)
+        assert float(v_p[0]) < 2.0, float(v_p[0])
+
+    # 2. Counterfactual solver finds a safe non-foul alternative away from a straight follow-in foul.
+    sx = cfg.baseline_x_from_pos(0.5)
+    ang_straight = math.atan2(0.86 - cfg.baseline_y, 0.86 - sx)
+    bad_straight = encode_action(0.5, ang_straight, 0.99).tolist()
+    bd_diag = Board(own=[(0.86, 0.86), (0.30, 0.72)], opp=[(0.65, 0.45)], queen=None, must_cover=False)
+    safe_alt = find_counterfactual_safe_shot(cfg, bd_diag, bad_straight)
+    assert safe_alt is not None and safe_alt != bad_straight
+
+    # 3. real_training_samples + step_shotnet_online + usable_shots(device="emulator") in isolated tmp dir.
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        orig = (learner.DATA, learner.MODELS, learner.SHOTS, learner.CORRECTIONS, learner.STATE,
+                learner.STATUS, learner.LOG, learner.VERSION)
+        try:
+            learner.DATA = tmp / "data"
+            learner.MODELS = tmp / "models"
+            learner.SHOTS = learner.DATA / "shots.jsonl"
+            learner.CORRECTIONS = learner.DATA / "shot_corrections.jsonl"
+            learner.STATE = learner.DATA / "learner_state.json"
+            learner.STATUS = learner.DATA / "learner_status.json"
+            learner.LOG = learner.DATA / "learner.log"
+            learner.VERSION = learner.MODELS / "version.json"
+            learner.DATA.mkdir(parents=True, exist_ok=True)
+            learner.MODELS.mkdir(parents=True, exist_ok=True)
+            (learner.MODELS / "shotnet.pt").write_bytes(st_bytes)
+            (learner.MODELS / "shotnet.npz").write_bytes(npz_bytes)
+
+            rec1 = {
+                "t": 1000.0, "device": "emulator", "player": 0, "touch": "adb-emulator",
+                "pre_own": [[0.75, 0.78], [0.30, 0.72]], "pre_opp": [[0.25, 0.30]], "pre_queen": None,
+                "must_cover": False, "action": [0.5, 1.0, 0.7], "post_own": [[0.30, 0.72]],
+                "post_queen": None, "foul": False, "obscured": False, "settled": True, "pocketed": 1, "reward": 10.0,
+            }
+            rec2 = {
+                "t": 1006.0, "device": "emulator", "player": 0, "touch": "adb-emulator",
+                "pre_own": [[0.30, 0.72]], "pre_opp": [[0.25, 0.30]], "pre_queen": None,
+                "must_cover": False, "action": [0.3, 2.0, 0.7], "post_own": [],
+                "post_queen": None, "foul": False, "obscured": False, "settled": True, "pocketed": 1, "reward": 10.0,
+            }
+            rec3 = {
+                "t": 1014.0, "device": "emulator", "player": 0, "touch": "adb-emulator",
+                "pre_own": [[0.86, 0.86], [0.30, 0.72]], "pre_opp": [[0.65, 0.45]], "pre_queen": None,
+                "must_cover": False, "action": [0.5, ang_straight, 0.99], "post_own": [[0.86, 0.86], [0.30, 0.72]],
+                "post_queen": None, "foul": True, "obscured": False, "settled": True, "pocketed": 0, "reward": -16.0,
+            }
+            rec_old_miss = {
+                "t": 950.0, "device": "emulator", "player": 0, "touch": "adb-emulator",
+                "pre_own": [[0.75, 0.78]], "pre_opp": [[0.25, 0.30]], "pre_queen": None,
+                "must_cover": False, "action": [0.2, 0.9, 0.7], "post_own": [[0.75, 0.78]],
+                "post_queen": None, "foul": False, "obscured": False, "settled": True, "pocketed": 0, "reward": -0.5,
+            }
+            rec_phone = {**rec1, "t": 900.0, "device": "phone", "touch": "adb"}
+            rec_q_pot = {
+                "t": 1005.0, "device": "emulator", "player": 0, "touch": "adb-emulator",
+                "pre_own": [[0.30, 0.72]], "pre_opp": [[0.25, 0.30]], "pre_queen": [0.50, 0.50],
+                "must_cover": False, "action": [0.4, 1.5, 0.7], "post_own": [[0.30, 0.72]],
+                "post_queen": None, "foul": False, "obscured": False, "settled": True, "pocketed": 0, "queen_covered": False, "reward": -1.0,
+            }
+            learner.SHOTS.write_text(json.dumps(rec_q_pot) + "\n", encoding="utf-8")
+            assert learner._recent_foul_or_miss(0) is False
+
+            learner.SHOTS.write_text("\n".join(json.dumps(r) for r in (rec_phone, rec_old_miss, rec1, rec2, rec3)) + "\n", encoding="utf-8")
+            assert learner._recent_foul_or_miss(0) is True
+
+            emu_only = exec_noise.usable_shots(learner.SHOTS, device="emulator")
+            assert len(emu_only) == 4 and all(r["device"] == "emulator" for r in emu_only)
+
+            samples, rstats = learner.real_training_samples(cfg=cfg, max_shots=50, max_new_corrections=1)
+            assert rstats["success"] == 3 and rstats["foul"] == 1 and rstats["poor"] == 1 and rstats["corrected"] >= 1, rstats
+            assert learner.CORRECTIONS.exists()
+            corr_rows = [json.loads(ln) for ln in learner.CORRECTIONS.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            # With max_new_corrections=1, the newest foul (rec3 at t=1014) must be corrected first before rec_old_miss.
+            assert len(corr_rows) == 1 and corr_rows[0]["key"].startswith("1014.00|") and corr_rows[0]["foul"] is True, corr_rows
+            # Realized continuation value on rec1 (10 + 0.9 * 10 = 19.0) and foul value on rec3 (-16.0)
+            emu_vals = [s["value"] for s in samples]
+            assert 19.0 in emu_vals and -16.0 in emu_vals, emu_vals
+
+            replay = [{**bd_safe, "targets": [safe_act], "target_w": [1.0], "value": 8.0, "weight": 1.0}] * 16
+            msg, ok = learner.step_shotnet_online({"device_mode": "phone", "online_replay_samples": 16, "online_epochs": 2}, replay)
+            assert ok and learner.VERSION.exists() and (learner.MODELS / "last_good" / "shotnet.npz").exists(), msg
+        finally:
+            (learner.DATA, learner.MODELS, learner.SHOTS, learner.CORRECTIONS, learner.STATE,
+             learner.STATUS, learner.LOG, learner.VERSION) = orig
+
 
 if __name__ == "__main__":
     import inspect

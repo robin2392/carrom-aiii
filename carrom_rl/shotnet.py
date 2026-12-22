@@ -76,8 +76,8 @@ def build_torch_model():
     return ShotNet()
 
 
-def mdn_nll(logits, mu, logstd, target, weight):
-    """Weighted negative log-likelihood of target actions [B, 3] under the mixture."""
+def mdn_log_prob(logits, mu, logstd, target):
+    """Per-sample log-probability of `target` [B, 3] under the Gaussian mixture."""
     import math
 
     import torch
@@ -85,7 +85,12 @@ def mdn_nll(logits, mu, logstd, target, weight):
     t = target.unsqueeze(1)  # [B, 1, 3]
     z = (t - mu) / logstd.exp()
     comp = -0.5 * (z * z).sum(-1) - logstd.sum(-1) - 1.5 * math.log(2 * math.pi)  # [B, K]
-    ll = torch.logsumexp(torch.log_softmax(logits, -1) + comp, dim=-1)
+    return torch.logsumexp(torch.log_softmax(logits, -1) + comp, dim=-1)
+
+
+def mdn_nll(logits, mu, logstd, target, weight):
+    """Weighted negative log-likelihood of target actions [B, 3] under the mixture."""
+    ll = mdn_log_prob(logits, mu, logstd, target)
     return -(ll * weight).sum() / weight.sum().clamp(min=1e-6)
 
 
@@ -153,6 +158,76 @@ class NumpyShotNet:
 
 
 # ----------------------------------------------------------------------------- training
+def _encode_training_rows(samples: list[dict], cfg: BoardConfig):
+    """Encode mixed positive-target, negative-action (foul/miss), and value-only samples into tensors."""
+    import torch
+
+    P, M, G, A, W, V, VM, NA, NW = [], [], [], [], [], [], [], [], []
+    for s in samples:
+        p, m, g = encode(cfg, [tuple(x) for x in s["own"]], [tuple(x) for x in s["opp"]],
+                         tuple(s["queen"]) if s.get("queen") else None, bool(s.get("must_cover")))
+        targets = list(s.get("targets") or [])
+        neg_actions = list(s.get("neg_actions") or [])
+        has_val = s.get("value") is not None
+        val_f = float(s["value"]) if has_val else 0.0
+        base_w = float(s.get("weight", 1.0))
+
+        if targets:
+            tw = np.asarray(s.get("target_w") or [1.0] * len(targets), dtype=np.float32)
+            tw = tw / max(1e-6, tw.sum())
+            for j, (a, w) in enumerate(zip(targets, tw)):
+                P.append(p); M.append(m); G.append(g)
+                A.append(a); W.append(float(w) * base_w)
+                V.append(val_f); VM.append(1.0 if (j == 0 and has_val) else 0.0)
+                if j == 0 and neg_actions:
+                    NA.append(neg_actions[0]); NW.append(float(s.get("neg_weight", base_w)))
+                else:
+                    NA.append([0.0, 0.0, 0.0]); NW.append(0.0)
+        elif neg_actions or has_val:
+            P.append(p); M.append(m); G.append(g)
+            A.append([0.0, 0.0, 0.0]); W.append(0.0)
+            V.append(val_f); VM.append(1.0 if has_val else 0.0)
+            if neg_actions:
+                NA.append(neg_actions[0]); NW.append(float(s.get("neg_weight", base_w)))
+            else:
+                NA.append([0.0, 0.0, 0.0]); NW.append(0.0)
+
+        for extra_neg in neg_actions[1:]:
+            P.append(p); M.append(m); G.append(g)
+            A.append([0.0, 0.0, 0.0]); W.append(0.0)
+            V.append(0.0); VM.append(0.0)
+            NA.append(extra_neg); NW.append(float(s.get("neg_weight", base_w)))
+
+    T = lambda x: torch.as_tensor(np.asarray(x, dtype=np.float32))  # noqa: E731
+    return tuple(map(T, (P, M, G, A, W, V, VM, NA, NW)))
+
+
+def _shotnet_losses(model, tensors, ii, value_weight: float, neg_coef: float):
+    import torch
+
+    P, M, G, A, W, V, VM, NA, NW = tensors
+    lg, mu, ls, v = model(P[ii], M[ii], G[ii])
+    w_sum = W[ii].sum()
+    if float(w_sum) > 1e-6:
+        pol = mdn_nll(lg, mu, ls, A[ii], W[ii])
+    else:
+        pol = lg.sum() * 0.0
+    vm_sum = VM[ii].sum()
+    if float(vm_sum) > 1e-6:
+        vl = (torch.nn.functional.smooth_l1_loss(v, V[ii], reduction="none") * VM[ii]).sum() / vm_sum
+    else:
+        vl = v.sum() * 0.0
+    nw_sum = NW[ii].sum()
+    if neg_coef > 0.0 and float(nw_sum) > 1e-6:
+        ll_neg = mdn_log_prob(lg, mu, ls, NA[ii])
+        # Smooth margin repulsion with damped small-count denominator so 1-2 foul rows cannot spike gradients.
+        neg_loss = (torch.nn.functional.softplus(ll_neg + 1.0) * NW[ii]).sum() / (nw_sum + 8.0)
+    else:
+        neg_loss = lg.sum() * 0.0
+    tot = pol + value_weight * vl + neg_coef * neg_loss
+    return tot, pol, vl, neg_loss
+
+
 def train(
     samples: list[dict],
     cfg: BoardConfig,
@@ -161,36 +236,25 @@ def train(
     batch_size: int = 256,
     lr: float = 1e-3,
     value_weight: float = 0.05,
+    neg_coef: float = 0.25,
     seed: int = 0,
     log=print,
 ):
     """Fit ShotNet on samples.
 
     Each sample: {"own","opp","queen","must_cover", "targets": [[a0,a1,a2], ...], "target_w": [...],
-                  "value": float | None, "weight": float}
+                  "value": float | None, "weight": float, optional "neg_actions": [...], "neg_weight": float}
     Returns (torch model, metrics dict).
     """
     import torch
 
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    # one row per (board, target action); value attached to the board's first row only
-    P, M, G, A, W, V, VM = [], [], [], [], [], [], []
-    for s in samples:
-        p, m, g = encode(cfg, [tuple(x) for x in s["own"]], [tuple(x) for x in s["opp"]],
-                         tuple(s["queen"]) if s.get("queen") else None, bool(s.get("must_cover")))
-        tw = np.asarray(s.get("target_w") or [1.0] * len(s["targets"]), dtype=np.float32)
-        tw = tw / max(1e-6, tw.sum())
-        for j, (a, w) in enumerate(zip(s["targets"], tw)):
-            P.append(p); M.append(m); G.append(g); A.append(a); W.append(w * float(s.get("weight", 1.0)))
-            has_v = j == 0 and s.get("value") is not None
-            V.append(float(s["value"]) if has_v else 0.0); VM.append(1.0 if has_v else 0.0)
-    T = lambda x: torch.as_tensor(np.asarray(x, dtype=np.float32))  # noqa: E731
-    P, M, G, A, W, V, VM = map(T, (P, M, G, A, W, V, VM))
-    n = len(A)
+    tensors = _encode_training_rows(samples, cfg)
+    n = len(tensors[0])
     idx = rng.permutation(n)
-    n_val = max(1, n // 10)
-    val_i, tr_i = idx[:n_val], idx[n_val:]
+    n_val = max(1, min(n - 1, n // 10)) if n >= 2 else 0
+    val_i, tr_i = (idx[:n_val], idx[n_val:]) if n_val > 0 else (idx, idx)
 
     model = build_torch_model()
     if init_state is not None:
@@ -198,20 +262,13 @@ def train(
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
-    def losses(ii):
-        lg, mu, ls, v = model(P[ii], M[ii], G[ii])
-        pol = mdn_nll(lg, mu, ls, A[ii], W[ii])
-        vl = (torch.nn.functional.smooth_l1_loss(v, V[ii], reduction="none") * VM[ii]).sum() / VM[ii].sum().clamp(min=1.0)
-        return pol, vl
-
     metrics: dict = {}
     for ep in range(epochs):
         model.train()
         perm = rng.permutation(tr_i)
         for b in range(0, len(perm), batch_size):
             ii = torch.as_tensor(perm[b:b + batch_size])
-            pol, vl = losses(ii)
-            loss = pol + value_weight * vl
+            loss, _, _, _ = _shotnet_losses(model, tensors, ii, value_weight, neg_coef)
             opt.zero_grad(); loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             opt.step()
@@ -219,7 +276,83 @@ def train(
         if ep == epochs - 1 or ep % 10 == 0:
             model.eval()
             with torch.no_grad():
-                vp, vv = losses(torch.as_tensor(val_i))
-            metrics = {"epoch": ep, "val_policy_nll": float(vp), "val_value_loss": float(vv), "rows": n}
+                vtot, vp, vv, vneg = _shotnet_losses(model, tensors, torch.as_tensor(val_i), value_weight, neg_coef)
+            metrics = {
+                "epoch": ep,
+                "val_loss": float(vtot),
+                "val_policy_nll": float(vp),
+                "val_value_loss": float(vv),
+                "val_neg_loss": float(vneg),
+                "rows": n,
+            }
             log(f"  [ShotNet] epoch {ep:3d} | held-out policy NLL {float(vp):+.3f} | value loss {float(vv):.3f}")
     return model, metrics
+
+
+def finetune_online(
+    samples: list[dict],
+    cfg: BoardConfig,
+    init_state: dict | None = None,
+    epochs: int = 2,
+    batch_size: int = 256,
+    lr: float = 5e-5,
+    value_weight: float = 0.05,
+    neg_coef: float = 0.25,
+    seed: int = 0,
+    max_val_degrade: float = 0.08,
+) -> tuple[bytes, bytes, dict]:
+    """Fast local CPU fine-tune on recent real shots (+ replay) with a before/after validation guard."""
+    import io
+    import math
+    import torch
+
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    tensors = _encode_training_rows(samples, cfg)
+    n = len(tensors[0])
+    if n < 8:
+        raise ValueError(f"Need at least 8 encoded rows for online fine-tune, got {n}")
+    idx = rng.permutation(n)
+    n_val = max(1, min(n - 1, n // 10))
+    val_t = torch.as_tensor(idx[:n_val])
+    tr_i = idx[n_val:]
+
+    model = build_torch_model()
+    if init_state is not None:
+        model.load_state_dict(init_state)
+
+    model.eval()
+    with torch.no_grad():
+        pre_tot, pre_pol, pre_val, pre_neg = _shotnet_losses(model, tensors, val_t, value_weight, neg_coef)
+    pre_loss = float(pre_tot)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    for _ in range(max(1, epochs)):
+        model.train()
+        perm = rng.permutation(tr_i)
+        for b in range(0, len(perm), batch_size):
+            ii = torch.as_tensor(perm[b:b + batch_size])
+            loss, _, _, _ = _shotnet_losses(model, tensors, ii, value_weight, neg_coef)
+            opt.zero_grad(); loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
+
+    model.eval()
+    with torch.no_grad():
+        post_tot, post_pol, post_val, post_neg = _shotnet_losses(model, tensors, val_t, value_weight, neg_coef)
+    post_loss = float(post_tot)
+    accepted = bool(math.isfinite(post_loss) and (not math.isfinite(pre_loss) or post_loss <= pre_loss + max_val_degrade))
+
+    buf, npz = io.BytesIO(), io.BytesIO()
+    torch.save(model.state_dict(), buf)
+    np.savez(npz, **export_numpy(model))
+    metrics = {
+        "rows": n,
+        "pre_val_loss": pre_loss,
+        "post_val_loss": post_loss,
+        "val_policy_nll": float(post_pol),
+        "val_value_loss": float(post_val),
+        "val_neg_loss": float(post_neg),
+        "accepted": accepted,
+    }
+    return buf.getvalue(), npz.getvalue(), metrics

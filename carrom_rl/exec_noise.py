@@ -36,8 +36,8 @@ MAX_SHOTS = 250
 MIN_GAIN = 0.005  # smoothed-AUC improvement needed to change the noise
 
 
-def usable_shots(shots_path: Path) -> list[dict]:
-    """Real shots with a full board + plan record (newest MAX_SHOTS)."""
+def usable_shots(shots_path: Path, device: str | None = None) -> list[dict]:
+    """Real shots with a full board + plan record (newest MAX_SHOTS), optionally filtered by device."""
     if not shots_path.exists():
         return []
     out = []
@@ -46,6 +46,8 @@ def usable_shots(shots_path: Path) -> list[dict]:
             continue
         r = json.loads(ln)
         if "pre_own" not in r or "pocketed" not in r or r.get("obscured") or not r.get("settled", True):
+            continue
+        if device is not None and r.get("device") != device:
             continue
         if r.get("touch", "adb") == "scrcpy":
             continue  # different touch method (see calibration.EXCLUDED_TOUCH)
