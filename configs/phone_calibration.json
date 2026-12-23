@@ -23,6 +23,18 @@
       "slider_x_max": 988,
       "slider_y": 2459,
       "top_slider_y": 328
+    },
+    "emulator-5554_900x1600": {
+      "screen_w": 900,
+      "screen_h": 1600,
+      "board_left": 24,
+      "board_top": 350,
+      "board_width": 863,
+      "board_height": 870,
+      "slider_x_min": 204,
+      "slider_x_max": 707,
+      "slider_y": 1379,
+      "top_slider_y": 208
     }
   }
 }

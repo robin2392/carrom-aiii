@@ -29,7 +29,8 @@ DATA = Path("data")
 MODELS = Path("models")
 SHOTS = DATA / "shots.jsonl"
 TRAJS = DATA / "trajectories.jsonl"
-SETTINGS = DATA / "settings.json"
+SETTINGS = Path("settings.json")  # project-root user settings (visible and easy to edit)
+LEGACY_SETTINGS = DATA / "settings.json"  # old location, still read if root file is missing
 CORRECTIONS = DATA / "shot_corrections.jsonl"
 STATE = DATA / "learner_state.json"
 STATUS = DATA / "learner_status.json"
@@ -37,11 +38,13 @@ LOG = DATA / "learner.log"
 VERSION = MODELS / "version.json"
 
 DEFAULT_SETTINGS = {
-    "cloud_backend": "daytona",      # "daytona" or "modal"
-    "play_only": False,              # true = play & record shots only, skip cloud training cycles
+    "learn_mode": "local",           # "local" = learn on this PC from your real shots (no cloud, no cost); "cloud" = old cloud learning
+    "cloud_backend": "daytona",      # "daytona" or "modal" (cloud mode only)
+    "play_only": False,              # true = play & record shots only, skip all learning
     "daytona_max_parallel": 2,       # max concurrent Daytona sandboxes (Tier 1: 10 vCPU / 10 GiB total)
     "daytona_total_vcpus": 10,       # Tier 1 live compute cap
     "daytona_total_mem_gib": 10.0,   # Tier 1 live memory cap
+    "shot_mode": "planner",           # "planner" = planner candidates + simulation search; "shotnet" = ShotNet seeds the shots, same search
     "both_sides": True,              # bot plays both bottom and top (practice / pass-and-play)
     "device_mode": "phone",          # "phone" (scrcpy + vision) or "emulator" (LDPlayer + game memory, practice only)
     "rotate_board": False,           # emulator: rotate game-memory board 180 deg (true/false) instead of guessing
@@ -64,6 +67,11 @@ DEFAULT_SETTINGS = {
     "lookahead_k": 10,               # how many top shots get a lookahead valuation
     "lookahead_samples": 120,        # quick noiseless sims per lookahead board
     "opp_denial_weight": 1.0,        # weight on the opponent's best reply when the turn passes
+    "potnet": True,                  # tiny value net: score the board after each shot and filter weak next-shot boards
+    "potnet_min_next_pots": 0.20,    # when we keep the turn, drop shots whose next board expects less than this many pots
+    "potnet_weight": 0.5,            # bonus weight (in coins) for shots that leave an easy next pot
+    "potnet_opp_risk": 0.40,         # drop shots that leave the opponent an easy pot (chance turn passes x expected opponent pots)
+    "potnet_epochs": 12,             # local PotNet training epochs per cycle
 }
 
 # Modal CPU pricing (approximate, USD): per physical core-hour and per GiB-hour of memory
@@ -73,9 +81,13 @@ GIB_HOUR = 0.008
 
 def load_settings() -> dict:
     DATA.mkdir(exist_ok=True)
-    if not SETTINGS.exists():
-        SETTINGS.write_text(json.dumps(DEFAULT_SETTINGS, indent=2), encoding="utf-8")
-    user = json.loads(SETTINGS.read_text(encoding="utf-8"))
+    path = SETTINGS
+    if not path.exists() and LEGACY_SETTINGS.exists():
+        path = LEGACY_SETTINGS
+    if not path.exists():
+        path = SETTINGS
+        path.write_text(json.dumps(DEFAULT_SETTINGS, indent=2), encoding="utf-8")
+    user = json.loads(path.read_text(encoding="utf-8"))
     return {**DEFAULT_SETTINGS, **user}
 
 
@@ -424,6 +436,67 @@ def should_run_shotnet(physics_updated: bool, n_shots: int, last_shotnet_shots: 
     return bool(physics_updated) or (n_shots - last_shotnet_shots) >= max(1, int(shotnet_every))
 
 
+def real_potnet_samples() -> list[dict]:
+    """Real boards (shooter frame) labelled by the real shot: own coins potted and turn kept."""
+    out: list[dict] = []
+    if not SHOTS.exists():
+        return out
+    for ln in SHOTS.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            r = json.loads(ln)
+        except Exception:
+            continue
+        if "pre_own" not in r or r.get("obscured"):
+            continue
+        own = r.get("pre_own") or []
+        if not own and not r.get("pre_queen"):
+            continue
+        foul = bool(r.get("foul"))
+        pocketed = int(r.get("pocketed", 0) or 0)
+        queen_gone = bool(r.get("pre_queen")) and r.get("post_queen") is None
+        keep = 1.0 if (not foul and (pocketed > 0 or r.get("queen_covered") or queen_gone)) else 0.0
+        out.append({
+            "own": own, "opp": r.get("pre_opp") or [],
+            "queen": r.get("pre_queen"), "must_cover": bool(r.get("must_cover")),
+            "pots": float(min(4, pocketed)), "keep": keep,
+        })
+    return out
+
+
+def step_potnet_local(settings: dict) -> tuple[str, bool]:
+    """Train the tiny PotNet value net on real boards (local CPU, a few seconds)."""
+    from carrom_rl import potnet
+
+    cfg, _ = _runtime_board_config(settings)
+    samples = real_potnet_samples()
+    if len(samples) < 30:
+        return f"PotNet skipped (only {len(samples)} real boards)", False
+    val = [s for i, s in enumerate(samples) if i % 8 == 0]
+    tr = [s for i, s in enumerate(samples) if i % 8 != 0]
+    path = MODELS / "potnet.npz"
+    old_val = potnet.eval_npz(path, val, cfg) if path.exists() else None
+    npz_bytes, new_val = potnet.train_potnet(
+        tr, val, cfg,
+        epochs=max(1, int(settings.get("potnet_epochs", 12))),
+        lr=float(settings.get("online_lr", 5e-5)) * 60.0,
+        seed=int(time.time()) % 100000,
+    )
+    if old_val is not None and new_val > old_val + 0.01:
+        msg = f"PotNet skipped (val loss {new_val:.3f} worse than saved {old_val:.3f})"
+        log("  " + msg)
+        return msg, False
+    (MODELS / "last_good").mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        shutil.copy2(path, MODELS / "last_good" / path.name)
+    _write_atomic(path, npz_bytes)
+    v = bump_version("PotNet updated", potnet_val_loss=round(new_val, 4), potnet_boards=len(samples))
+    msg = f"PotNet v{v}: val {new_val:.3f} ({len(tr)} train, {len(val)} val real boards)"
+    log("  " + msg)
+    return msg, True
+
+
 def step_physics(settings: dict, backend) -> tuple[float, str, bool]:
     """Returns (cost estimate, summary, physics_updated)."""
     import numpy as np
@@ -536,19 +609,60 @@ def load_local_replay(max_items: int = 12000) -> list[dict]:
         return []
 
 
-def step_shotnet_online(settings: dict, replay_pool: list[dict]) -> tuple[str, bool]:
-    """Fast local CPU ShotNet update after every real shot (including foul/miss feedback)."""
+def step_physics_local(settings: dict) -> tuple[str, bool]:
+    """Local physics update from direct trajectory measurements (no cloud, no cost).
+
+    Uses the striker's measured launch direction, speed curve and slowdown. It only applies
+    values when the evidence is solid, so it cannot drift from noise.
+    """
+    from carrom_rl.calibration import fit_launch, load_trajectories, load_video_table
+    from carrom_rl.config import load_board_config, save_board_config
+
+    base = load_board_config()
+    trajs = load_trajectories(TRAJS)
+    fixed, lines = fit_launch(trajs, base)
+    video = load_video_table()
+    if video:
+        fixed = {**{k: v for k, v in fixed.items() if k not in ("friction_decel", "viscous_damping")}, **video}
+        lines.append("table physics fixed from video: " + ", ".join(f"{k}={v:.3g}" for k, v in video.items()))
+    for ln in lines:
+        log("  [physics-local] " + ln)
+    changed = {k: v for k, v in fixed.items()
+               if hasattr(base, k) and abs(float(v) - float(getattr(base, k))) > 1e-4}
+    if not changed:
+        return "local physics: no change (" + (lines[0] if lines else "no data") + ")", False
+    save_board_config(_apply(base, changed))
+    bump_version("physics: local direct measurements", physics_note=", ".join(changed))
+    msg = "local physics updated: " + ", ".join(f"{k}={v:.4g}" for k, v in changed.items())
+    log("  " + msg)
+    return msg, True
+
+
+def step_shotnet_online(
+    settings: dict,
+    replay_pool: list[dict],
+    *,
+    epochs: int | None = None,
+    lr: float | None = None,
+    max_shots: int = 400,
+    max_new_corrections: int = 6,
+    replay_limit: int | None = None,
+    label: str = "online ShotNet",
+) -> tuple[str, bool]:
+    """Fast local CPU ShotNet update on real shots (including foul/miss feedback) + local replay."""
     import io
     import numpy as np
     import torch
     from carrom_rl import shotnet
 
     cfg, _ = _runtime_board_config(settings)
-    real, rstats = real_training_samples(cfg=cfg, max_shots=400, max_new_corrections=6)
+    real, rstats = real_training_samples(cfg=cfg, max_shots=max_shots, max_new_corrections=max_new_corrections)
     if not real:
-        return "online ShotNet skipped (no usable real shots yet)", False
+        return f"{label} skipped (no usable real shots yet)", False
 
     n_rep = max(0, int(settings.get("online_replay_samples", 2048)))
+    if replay_limit is not None:
+        n_rep = max(0, int(replay_limit))
     if replay_pool and n_rep > 0:
         if len(replay_pool) > n_rep:
             rng = np.random.default_rng(int(time.time()) % 100000)
@@ -561,7 +675,7 @@ def step_shotnet_online(settings: dict, replay_pool: list[dict]) -> tuple[str, b
 
     batch = rep_batch + real
     if len(batch) < 8:
-        return f"online ShotNet waiting for data ({len(batch)}/8 rows)", False
+        return f"{label} waiting for data ({len(batch)}/8 rows)", False
 
     net_path, state_path = MODELS / "shotnet.npz", MODELS / "shotnet.pt"
     init_state = torch.load(io.BytesIO(state_path.read_bytes()), map_location="cpu", weights_only=True) if state_path.exists() else None
@@ -569,12 +683,12 @@ def step_shotnet_online(settings: dict, replay_pool: list[dict]) -> tuple[str, b
         batch,
         cfg,
         init_state=init_state,
-        epochs=max(1, int(settings.get("online_epochs", 2))),
-        lr=float(settings.get("online_lr", 5e-5)),
+        epochs=max(1, int(epochs if epochs is not None else settings.get("online_epochs", 2))),
+        lr=float(lr if lr is not None else settings.get("online_lr", 5e-5)),
         seed=int(time.time()) % 100000,
     )
     if not metrics["accepted"]:
-        msg = (f"online ShotNet rejected (val loss {metrics['pre_val_loss']:.3f} -> "
+        msg = (f"{label} rejected (val loss {metrics['pre_val_loss']:.3f} -> "
                f"{metrics['post_val_loss']:.3f})")
         log("  " + msg)
         return msg, False
@@ -586,18 +700,32 @@ def step_shotnet_online(settings: dict, replay_pool: list[dict]) -> tuple[str, b
     _write_atomic(state_path, state_bytes)
     _write_atomic(net_path, npz_bytes)
     v = bump_version(
-        "ShotNet online update",
+        label + " update",
         online_val_loss=round(metrics["post_val_loss"], 3),
         online_real_good=rstats["success"],
         online_real_fouls=rstats["foul"],
         online_real_poor=rstats["poor"],
         online_corrected=rstats["corrected"],
     )
-    msg = (f"online ShotNet v{v}: val {metrics['pre_val_loss']:.3f}->{metrics['post_val_loss']:.3f} "
+    msg = (f"{label} v{v}: val {metrics['pre_val_loss']:.3f}->{metrics['post_val_loss']:.3f} "
            f"({rstats['success']} good, {rstats['foul']} fouls, {rstats['poor']} weak, "
            f"{rstats['corrected']} corrected + {len(rep_batch)} replay)")
     log("  " + msg)
     return msg, True
+
+
+def step_shotnet_local(settings: dict, replay_pool: list[dict]) -> tuple[str, bool]:
+    """Deeper local CPU ShotNet training on real shots + local replay pool (replaces cloud self-play)."""
+    return step_shotnet_online(
+        settings,
+        replay_pool,
+        epochs=max(1, int(settings.get("train_epochs", 5))),
+        lr=float(settings.get("online_lr", 5e-5)) * 2.0,
+        max_shots=600,
+        max_new_corrections=12,
+        replay_limit=int(settings.get("train_max_samples", 120000)),
+        label="local ShotNet",
+    )
 
 
 def step_shotnet(settings: dict, backend) -> tuple[float, str]:
@@ -681,21 +809,30 @@ def main() -> int:
     parent = int(sys.argv[1]) if len(sys.argv) > 1 else None
     settings = load_settings()
     (MODELS / "last_good").mkdir(parents=True, exist_ok=True)
-    backend_name, backend = get_backend(settings)
-    backend_label = backend_name.capitalize()
+    local_mode = str(settings.get("learn_mode", "local")).strip().lower() != "cloud"
+    if local_mode:
+        backend_name, backend = "local", None
+        backend_label = "Local CPU"
+    else:
+        backend_name, backend = get_backend(settings)
+        backend_label = backend_name.capitalize()
     spent = 0.0
     budget = float(settings["budget_usd_per_session"])
-    set_status(state="starting", backend=backend_name, spent=0.0, budget=budget)
-    log(f"learner started on {backend_label} (budget ${budget:.2f}, every {settings['learn_every_shots']} shots; "
-        f"online update every {settings.get('online_shotnet_every', 1)} shot)")
+    set_status(state="starting", backend=backend_name, spent=0.0, budget=budget, mode="local" if local_mode else "cloud")
+    log(f"learner started: {backend_label} (every {settings['learn_every_shots']} shots; "
+        f"online update every {settings.get('online_shotnet_every', 1)} shot; play_only={settings.get('play_only')})")
 
-    replay_pool = load_local_replay() if int(settings.get("online_shotnet_every", 1)) > 0 else []
+    replay_pool = load_local_replay() if (int(settings.get("online_shotnet_every", 1)) > 0 or local_mode) else []
     est_cycle = 0.08
-    with backend.session():
-        try:
-            spent += upload_existing_samples(backend_name, backend)
-        except Exception as exc:
-            log(f"initial upload failed: {exc}")
+    from contextlib import nullcontext
+
+    session = nullcontext() if local_mode else backend.session()
+    with session:
+        if not local_mode:
+            try:
+                spent += upload_existing_samples(backend_name, backend)
+            except Exception as exc:
+                log(f"initial upload failed: {exc}")
         while parent is None or pid_alive(parent):
             settings = load_settings()
             state = _load(STATE, {"shots_at_last_cycle": 0})
@@ -734,15 +871,20 @@ def main() -> int:
                     nxt_msg = f"next cycle in {settings['learn_every_shots'] - new} shots"
                     detail_msg = f"{just_online} | {nxt_msg}" if just_online else nxt_msg
                     set_status(state="idle", detail=detail_msg[:120], spent=round(spent, 2))
-                elif spent + est_cycle > budget:
+                elif (not local_mode) and spent + est_cycle > budget:
                     set_status(state="budget reached", detail=f"spent ~${spent:.2f} of ${budget:.2f} this session",
                                spent=round(spent, 2))
                 else:
                     try:
-                        log(f"cycle start ({n} shots total, {new} new)")
-                        set_status(state="physics", detail="fitting sim to your real shots")
-                        c1, msg1, physics_updated = step_physics(settings, backend)
-                        log("  " + msg1)
+                        log(f"cycle start ({n} shots total, {new} new, mode={backend_name})")
+                        set_status(state="physics", detail="fitting physics to your real shots")
+                        if local_mode:
+                            msg1, physics_updated = step_physics_local(settings)
+                            c1 = 0.0
+                            log("  " + msg1)
+                        else:
+                            c1, msg1, physics_updated = step_physics(settings, backend)
+                            log("  " + msg1)
                         set_status(state="noise", detail="matching planner confidence to real shots")
                         try:
                             msg_n, noise_updated = step_noise(settings)
@@ -754,9 +896,15 @@ def main() -> int:
                         last_sn = int(state.get("shots_at_last_shotnet", state["shots_at_last_cycle"]))
                         shotnet_every = int(settings.get("shotnet_every_shots", 100))
                         if should_run_shotnet(physics_updated, n, last_sn, shotnet_every):
-                            set_status(state="self-play", detail=f"ShotNet self-play + training on {backend_label}",
-                                       last_physics=msg1)
-                            c2, msg2 = step_shotnet(settings, backend)
+                            if local_mode:
+                                set_status(state="training", detail="local: training ShotNet on real shots",
+                                           last_physics=msg1)
+                                msg2, _ = step_shotnet_local(settings, replay_pool)
+                                c2 = 0.0
+                            else:
+                                set_status(state="self-play", detail=f"ShotNet self-play + training on {backend_label}",
+                                           last_physics=msg1)
+                                c2, msg2 = step_shotnet(settings, backend)
                             log("  " + msg2)
                             state["shots_at_last_shotnet"] = n
                             state["shots_at_last_online"] = n
@@ -765,13 +913,23 @@ def main() -> int:
                             c2 = 0.0
                             msg2 = f"ShotNet skipped (physics unchanged; next in {rem} shots)"
                             log("  " + msg2)
+                        msg_p = "PotNet skipped (off in settings)"
+                        if bool(settings.get("potnet", True)):
+                            set_status(state="training", detail="local: training PotNet value net", last_physics=msg1)
+                            try:
+                                msg_p, _ = step_potnet_local(settings)
+                            except Exception as exc_p:
+                                msg_p = f"PotNet failed: {exc_p}"
+                            log("  " + msg_p)
                         spent += c1 + c2
                         est_cycle = max(0.03, c1 + c2)
                         state["shots_at_last_cycle"] = n
                         _write_atomic(STATE, json.dumps(state).encode("utf-8"))
+                        done_txt = "local cycle done" if local_mode else f"cycle done (~${c1 + c2:.2f}); session ~${spent:.2f}"
                         set_status(state="idle", spent=round(spent, 2), last_physics=msg1, last_shotnet=msg2,
-                                   detail=f"cycle done (~${c1 + c2:.2f}); next in {settings['learn_every_shots']} shots")
-                        log(f"cycle done, cost ~${c1 + c2:.2f}, session ~${spent:.2f}")
+                                   last_potnet=msg_p[:120],
+                                   detail=f"{done_txt}; next in {settings['learn_every_shots']} shots")
+                        log(done_txt)
                     except Exception as exc:
                         log("cycle failed: " + "".join(traceback.format_exception(exc))[-1500:])
                         set_status(state="error", detail=str(exc)[:200])

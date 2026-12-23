@@ -165,10 +165,15 @@ class EmuBot:
         self.reward_cfg = RewardConfig()
         self.cfg = emu_board_config(load_board_config(), self.table)
         self.net = None
+        self.potnet = None
         self.version = None
         self.mtime = None
         self._reload(first=True)
-        self.planner = ShotPlanner(self.cfg, workers=4, net=self.net, **lookahead_kwargs(self.settings))
+        self.planner = ShotPlanner(self.cfg, workers=4, net=self.net, potnet=self.potnet,
+                                   potnet_weight=float(self.settings.get("potnet_weight", 0.5)),
+                                   potnet_min_next_pots=float(self.settings.get("potnet_min_next_pots", 0.2)),
+                                   potnet_opp_risk=float(self.settings.get("potnet_opp_risk", 0.4)),
+                                   **lookahead_kwargs(self.settings))
         self.planner.warmup()
         self._match_cols: dict[str, dict[str, str]] = {}
         print(f"  physics: {engine_label()} (v_max={self.striker_v_max:.1f})")
@@ -192,7 +197,11 @@ class EmuBot:
         self.cfg = emu_board_config(load_board_config(), detected)
         if getattr(self, "planner", None) is not None:
             self.planner.close()
-            self.planner = ShotPlanner(self.cfg, workers=4, net=self.net, **lookahead_kwargs(self.settings))
+            self.planner = ShotPlanner(self.cfg, workers=4, net=self.net, potnet=self.potnet,
+                                       potnet_weight=float(self.settings.get("potnet_weight", 0.5)),
+                                       potnet_min_next_pots=float(self.settings.get("potnet_min_next_pots", 0.2)),
+                                   potnet_opp_risk=float(self.settings.get("potnet_opp_risk", 0.4)),
+                                       **lookahead_kwargs(self.settings))
             self.planner.warmup()
         print(f"  [Arena] detected table '{detected}' ({engine_label()})", flush=True)
 
@@ -207,10 +216,14 @@ class EmuBot:
         if net_path.exists():
             from carrom_rl.shotnet import NumpyShotNet
             self.net = NumpyShotNet(net_path, self.cfg)
+        pot_path = MODELS / "potnet.npz"
+        if pot_path.exists():
+            from carrom_rl.potnet import NumpyPotNet
+            self.potnet = NumpyPotNet(pot_path, self.cfg)
         v = json.loads(VERSION.read_text(encoding="utf-8")) if VERSION.exists() else {}
         self.version = v.get("version", 0)
         if not first:
-            self.planner.set_models(self.cfg, self.net)
+            self.planner.set_models(self.cfg, self.net, self.potnet)
             print(f"  [Models] Loaded v{self.version}", flush=True)
         return True
 
@@ -605,7 +618,11 @@ class EmuBot:
             self._sync_physics_env()
             if getattr(self, "planner", None) is not None:
                 self.planner.close()
-                self.planner = ShotPlanner(self.cfg, workers=4, net=self.net, **lookahead_kwargs(self.settings))
+                self.planner = ShotPlanner(self.cfg, workers=4, net=self.net, potnet=self.potnet,
+                                           potnet_weight=float(self.settings.get("potnet_weight", 0.5)),
+                                           potnet_min_next_pots=float(self.settings.get("potnet_min_next_pots", 0.2)),
+                                           potnet_opp_risk=float(self.settings.get("potnet_opp_risk", 0.4)),
+                                           **lookahead_kwargs(self.settings))
                 self.planner.warmup()
             print(f"  [Striker] calibrated max speed v0={new_vmax:.1f} from memory", flush=True)
 
@@ -1056,7 +1073,10 @@ class EmuBot:
                 time.sleep(1.0)
                 self.select_live_tl()
                 continue
-            plan = self.planner.plan(board)
+            if str(self.settings.get("shot_mode", "planner")).lower() == "shotnet":
+                plan = self.planner.plan_net(board)
+            else:
+                plan = self.planner.plan(board)
             act = decode_action(plan.action, self.cfg)
             shot_num += 1
             print(f"[Shot {shot_num} | {'bottom' if side == 0 else 'top'}] own={len(own)} opp={len(opp)} "

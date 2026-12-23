@@ -194,6 +194,7 @@ class Models:
     def __init__(self) -> None:
         self.cfg = load_board_config()
         self.net = None
+        self.potnet = None
         self.version = None
         self.mtime = None
         self.reload(first=True)
@@ -209,6 +210,11 @@ class Models:
             from carrom_rl.shotnet import NumpyShotNet
 
             self.net = NumpyShotNet(net_path, self.cfg)
+        pot_path = MODELS / "potnet.npz"
+        if pot_path.exists():
+            from carrom_rl.potnet import NumpyPotNet
+
+            self.potnet = NumpyPotNet(pot_path, self.cfg)
         v = json.loads(VERSION.read_text(encoding="utf-8")) if VERSION.exists() else {}
         self.version = v.get("version", 0)
         if not first:
@@ -310,8 +316,13 @@ def main() -> int:
         detector = VisionDetector(Path("vision.onnx"))
         print("  vision: v1 (vision.onnx)")
     models = Models()
-    print(f"  models: physics + {'ShotNet' if models.net is not None else 'no ShotNet yet'} (v{models.version})")
-    planner = ShotPlanner(models.cfg, workers=4, net=models.net, **lookahead_kwargs(settings))
+    print(f"  models: physics + {'ShotNet' if models.net is not None else 'no ShotNet yet'}"
+          f" + {'PotNet' if models.potnet is not None else 'no PotNet yet'} (v{models.version})")
+    planner = ShotPlanner(models.cfg, workers=4, net=models.net, potnet=models.potnet,
+                          potnet_weight=float(settings.get("potnet_weight", 0.5)),
+                          potnet_min_next_pots=float(settings.get("potnet_min_next_pots", 0.2)),
+                          potnet_opp_risk=float(settings.get("potnet_opp_risk", 0.4)),
+                          **lookahead_kwargs(settings))
     from carrom_rl.game_physics import engine_label
     print(f"  physics: {engine_label()}")
     break_state = {"active": False, "games": int(settings.get("break_test_games", 12)), "done": break_tests_done()}
@@ -338,7 +349,10 @@ def main() -> int:
                       queen=_q_to_player(player, det.queen), must_cover=must_cover[player])
         if not board.own and board.queen is None:
             return player, board, None, None, None
-        plan = planner.plan(board)
+        if str(settings.get("shot_mode", "planner")).lower() == "shotnet":
+            plan = planner.plan_net(board)
+        else:
+            plan = planner.plan(board)
         b, a, p = decode_action(plan.action, models.cfg)
         break_state["active"] = False
         if break_state["games"] > 0 and is_opening_rack(board) and break_state["done"] < break_state["games"]:
@@ -411,7 +425,7 @@ def main() -> int:
     try:
         while True:
             if models.reload():
-                planner.set_models(models.cfg, models.net)
+                planner.set_models(models.cfg, models.net, models.potnet)
             wait_status: dict = {}
             had_cached = cached_ready is not None
             ready = cached_ready or wait_for_turn_ready(grab_frame, detector, layout, settle_gap_s=0.14,

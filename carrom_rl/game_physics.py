@@ -149,25 +149,28 @@ POCKET_PULL_GATED = False
 
 
 # ----------------------------------------------------------------------------- engine selection
-# data/settings.json keys (all optional):
+# settings.json keys (all optional):
 #   "physics_engine":   "game" (this file) or "old" (physics.PhysicsWorld, the fitted sim)
 #   "game_table":       one of TABLES (which arena the bot plays in)
 #   "game_pocket_rule": "hole" (measured, default), "gate" or "radius" (old placeholders)
-SETTINGS_PATH = Path(__file__).resolve().parents[1] / "data" / "settings.json"
+SETTINGS_PATH = Path(__file__).resolve().parents[1] / "settings.json"
+LEGACY_SETTINGS_PATH = Path(__file__).resolve().parents[1] / "data" / "settings.json"
 ENGINE_DEFAULTS = {"physics_engine": "game", "game_table": "standard", "game_pocket_rule": "hole"}
 _ENGINE: dict | None = None
 
 
 def engine_settings() -> dict:
-    """Engine choice from data/settings.json (CARROM_GAME_TABLE env var checked dynamically)."""
+    """Engine choice from settings.json (CARROM_GAME_TABLE env var checked dynamically)."""
     global _ENGINE
     if _ENGINE is None:
         s = dict(ENGINE_DEFAULTS)
-        try:
-            user = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-            s.update({k: user[k] for k in ENGINE_DEFAULTS if k in user})
-        except Exception:
-            pass
+        for p in (SETTINGS_PATH, LEGACY_SETTINGS_PATH):
+            try:
+                user = json.loads(p.read_text(encoding="utf-8"))
+                s.update({k: user[k] for k in ENGINE_DEFAULTS if k in user})
+                break
+            except Exception:
+                continue
         if s["game_table"] not in TABLES:
             s["game_table"] = ENGINE_DEFAULTS["game_table"]
         if s["game_pocket_rule"] not in ("hole", "gate", "radius"):

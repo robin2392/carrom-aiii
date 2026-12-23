@@ -16,6 +16,7 @@ __pycache__/
 .idea/
 
 # Local secrets & runtime logs/artifacts/captures
+/settings.json
 data/settings.json
 data/*.log
 data/runs/

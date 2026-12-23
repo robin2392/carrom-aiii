@@ -1,15 +1,17 @@
 {
-  "version": 62,
-  "note": "ShotNet online update",
-  "updated": "2026-12-22 20:30:33",
-  "physics_note": "held-out (50 shots): error 0.253 -> 0.248, pocket agreement 62% -> 66%",
+  "version": 211,
+  "note": "online ShotNet update",
+  "updated": "2026-12-23 17:28:21",
+  "physics_note": "angle_bias_rad, friction_decel",
   "selfplay_pot_rate": 76.2,
   "selfplay_points_per_turn": 38.1,
-  "noise_note": "exec noise: 250 shots, real pot rate 71%; current (aim 0.69 deg, power 0.040, pos 0.008) predicts 65% (AUC 0.756, Brier 0.172); best x0.5 (aim 0.34 deg, power 0.020, pos 0.004) predicts 75% (AUC 0.773 smoothed 0.766, Brier 0.157)",
+  "noise_note": "exec noise: 250 shots, real pot rate 86%; current (aim 0.69 deg, power 0.040, pos 0.008) predicts 64% (AUC 0.903, Brier 0.140); best x0.5 (aim 0.34 deg, power 0.020, pos 0.004) predicts 77% (AUC 0.918 smoothed 0.921, Brier 0.092)",
   "oldnet_points_per_turn": 11.39,
-  "online_val_loss": -0.881,
-  "online_real_good": 348,
-  "online_real_fouls": 1,
-  "online_real_poor": 51,
-  "online_corrected": 41
+  "online_val_loss": -1.155,
+  "online_real_good": 203,
+  "online_real_fouls": 36,
+  "online_real_poor": 161,
+  "online_corrected": 178,
+  "potnet_val_loss": 0.9556,
+  "potnet_boards": 2433
 }

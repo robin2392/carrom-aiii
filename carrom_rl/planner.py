@@ -570,6 +570,10 @@ class ShotPlanner:
         n_final: int = 24,
         allow_backward: bool = False,
         net=None,
+        potnet=None,
+        potnet_weight: float = 0.5,
+        potnet_min_next_pots: float = 0.2,
+        potnet_opp_risk: float = 0.4,
         gamma: float = 0.9,
         net_samples_per_comp: int = 3,
         lookahead_k: int = 0,
@@ -591,6 +595,10 @@ class ShotPlanner:
         self.strategy_rollouts = int(strategy_rollouts)
         self.cfg = cfg
         self.net = net  # NumpyShotNet or None
+        self.potnet = potnet  # NumpyPotNet or None (tiny next-board value net)
+        self.potnet_weight = float(potnet_weight)
+        self.potnet_min_next_pots = float(potnet_min_next_pots)
+        self.potnet_opp_risk = float(potnet_opp_risk)
         self.gamma = float(gamma)
         self.net_samples_per_comp = int(net_samples_per_comp)
         self._net_payload = (str(id(net)) + str(np.random.random()), net.w) if net is not None else None
@@ -612,10 +620,11 @@ class ShotPlanner:
         self.workers = max(1, int(workers))
         self._pool: ProcessPoolExecutor | None = ProcessPoolExecutor(self.workers) if self.workers > 1 else None
 
-    def set_models(self, cfg: BoardConfig, net) -> None:
-        """Hot-swap physics and ShotNet (used when the background learner publishes new models)."""
+    def set_models(self, cfg: BoardConfig, net, potnet=None) -> None:
+        """Hot-swap physics, ShotNet and PotNet (used when the background learner publishes new models)."""
         self.cfg = cfg
         self.net = net
+        self.potnet = potnet
         self._net_payload = (f"net-{time.time()}", net.w) if net is not None else None
 
     def warmup(self) -> None:
@@ -877,23 +886,64 @@ class ShotPlanner:
                 rep_vals = [0.85 * float(rv) + 0.15 * float(nvi) for rv, nvi in zip(rep_vals, nv)]
             except Exception:
                 pass
-        best, best_v, info = pool[0], -1e9, {}
+        # PotNet: tiny value net on the board each shot leaves. It says if the next shot can
+        # pot our coins easily. Weak next boards (when we keep the turn) are filtered out.
+        pn_pots: np.ndarray | None = None
+        pn_keep: np.ndarray | None = None
+        if self.potnet is not None and rep_boards:
+            try:
+                pp, pk = self.potnet.predict([(b.own, b.opp, b.queen, b.must_cover) for b in rep_boards])
+                pn_pots = np.asarray(pp, dtype=np.float64)
+                pn_keep = np.asarray(pk, dtype=np.float64)
+            except Exception:
+                pn_pots = pn_keep = None
+        coin_w = float(self.reward_cfg.coin_pocketed)
+        scored: list[tuple[bool, float, int, dict]] = []
         for i, o, pts, p_cont, my_idx, op_idx, open_drift in cand_specs:
             v_my = (rep_vals[my_idx] + 0.5 * open_drift) if my_idx is not None else 0.0
             v_opp = rep_vals[op_idx] if op_idx is not None else 0.0
             v = pts + self.gamma * p_cont * v_my - self.opp_denial_weight * (1.0 - p_cont) * v_opp
-            if v > best_v:
-                best, best_v = i, v
-                info = {
-                    "value": v,
-                    "points": pts,
-                    "pots": float(np.mean([x[1] for x in o])),
-                    "fouls": float(np.mean([x[2] for x in o])),
-                    "keeps_turn": p_cont,
-                    "my_next_value": v_my,
-                    "opp_next_value": v_opp,
-                    "safety": i not in pot_pool,
-                }
+            next_pots: float | None = None
+            next_keep = 0.0
+            opp_next_pots: float | None = None
+            opp_risk = 0.0
+            if pn_pots is not None:
+                if my_idx is not None:
+                    next_pots = float(pn_pots[my_idx])
+                    next_keep = float(pn_keep[my_idx])
+                    v += self.potnet_weight * coin_w * self.gamma * p_cont * next_pots
+                if op_idx is not None:
+                    opp_next_pots = float(pn_pots[op_idx])
+                    opp_risk = (1.0 - p_cont) * opp_next_pots
+                    v -= coin_w * self.opp_denial_weight * (self.potnet_weight + 0.35) * opp_risk
+            weak = bool(
+                pn_pots is not None and my_idx is not None and p_cont >= 0.5 and pts > 0.5
+                and next_pots is not None and next_pots < self.potnet_min_next_pots
+            )
+            # Handover check: if the turn passes and the board we give the opponent is easy
+            # (PotNet expects many opponent pots), drop this shot when a safer shot exists.
+            bad_opp = bool(
+                pn_pots is not None and op_idx is not None and opp_risk >= self.potnet_opp_risk
+            )
+            skip = weak or bad_opp
+            scored.append((skip, v, i, {
+                "value": v,
+                "points": pts,
+                "pots": float(np.mean([x[1] for x in o])),
+                "fouls": float(np.mean([x[2] for x in o])),
+                "keeps_turn": p_cont,
+                "my_next_value": v_my,
+                "opp_next_value": v_opp,
+                "next_pots": next_pots,
+                "next_keep": next_keep,
+                "opp_next_pots": opp_next_pots,
+                "weak_next": weak,
+                "bad_opp": bad_opp,
+                "safety": i not in pot_pool,
+            }))
+        strong = [c for c in scored if not c[0]]
+        pick_from = strong if strong else scored
+        _, _, best, info = max(pick_from, key=lambda c: c[1])
         return best, info
 
     def _quick_value(self, board: Board) -> float:
@@ -911,7 +961,43 @@ class ShotPlanner:
         out[2] = np.clip(out[2], -0.999, 0.999)
         return out.astype(np.float32)
 
+    def plan_net(self, board: Board) -> PlanResult:
+        """ShotNet seeds the shot; the same physics pipeline as plan() picks the final shot.
+
+        ShotNet proposes its shots (mixture components and samples). Those become the seed
+        candidates, then the planner's normal pipeline runs: noiseless screening, refinement
+        around the best seeds, power probes, noisy rollouts and strategy lookahead.
+        Falls back to the normal planner when no ShotNet is loaded or it proposes nothing.
+        """
+        t0 = time.monotonic()
+        if self.net is None:
+            return self.plan(board)
+        proposals = self.net.propose(board.own, board.opp, board.queen, board.must_cover,
+                                    self.net_samples_per_comp, self.rng)
+        acts: list[np.ndarray] = []
+        srcs: list[str] = []
+        seen: set[tuple[float, float, float]] = set()
+        for a, src in proposals:
+            a = snap_striker(self.cfg, board, a)
+            key = (round(float(a[0]), 3), round(float(a[1]), 3), round(float(a[2]), 3))
+            if key in seen:
+                continue
+            seen.add(key)
+            acts.append(np.asarray(a, dtype=np.float32))
+            srcs.append(src)
+        if not acts:
+            return self.plan(board)
+        needs_split = self._needs_split(board)
+        prefer_acc = not needs_split
+        res = self._search(board, acts, srcs, needs_split=needs_split, prefer_acc=prefer_acc,
+                           tie_idx=0, t0=t0)
+        if res.diagnostics is not None:
+            res.diagnostics["strategy"] = f"shotnet+{res.diagnostics.get('strategy', self.strategy)}"
+        return res
+
     def plan(self, board: Board) -> PlanResult:
+        """Full simulation search: prior + target + wide candidates, then physics screening,
+        refinement, noisy rollouts and lookahead."""
         t0 = time.monotonic()
         needs_split = self._needs_split(board)
         prefer_acc = not needs_split
@@ -922,6 +1008,13 @@ class ShotPlanner:
             wide = self._wide_samples(self.n_wide)
             acts += wide
             srcs += ["wide"] * len(wide)
+        return self._search(board, acts, srcs, needs_split=needs_split, prefer_acc=prefer_acc,
+                            tie_idx=0, t0=t0)
+
+    def _search(self, board: Board, acts: list[np.ndarray], srcs: list[str], needs_split: bool,
+                prefer_acc: bool, tie_idx: int | None, t0: float) -> PlanResult:
+        """Shared physics pipeline used by plan() and plan_net(): screen -> refine -> probes ->
+        noisy rollouts -> strategy lookahead. `acts`/`srcs` are the seed candidates."""
         # simulate exactly the striker spot the real game will use
         acts = [snap_striker(self.cfg, board, a) for a in acts]
 
@@ -1021,7 +1114,8 @@ class ShotPlanner:
         else:
             robust = self._evaluate(board, [acts[i] for i in top], noises, use_value=False, prefer_accurate=prefer_acc)
         scores = np.array([r[0] for r in robust])
-        scores[0] += 1e-3  # tie -> prefer the simple geometric shot
+        if tie_idx is not None:
+            scores[tie_idx] += 1e-3  # tie -> prefer the simplest seed shot
         if packed_break:
             hard_top = [idx for idx, act_idx in enumerate(top) if float(decode_action(acts[act_idx], self.cfg)[2]) >= 0.80]
             elig = hard_top if hard_top else list(range(len(top)))
@@ -1073,10 +1167,18 @@ class ShotPlanner:
                     "foul_prob": float(v2_info["fouls"]),
                     "my_next_value": float(v2_info.get("my_next_value", v2_info["value"])),
                     "opp_next_value": float(v2_info.get("opp_next_value", 0.0)),
+                    "next_pots": v2_info.get("next_pots"),
+                    "opp_next_pots": v2_info.get("opp_next_pots"),
                     "keeps_turn": bool(v2_info["keeps_turn"] >= 0.5),
                     "lookahead_total": float(v2_info["value"]),
                     "selected": True,
                 })
+            if v2_info is not None:
+                for r in ranked:
+                    if r["selected"]:
+                        r["next_pots"] = v2_info.get("next_pots")
+                        r["opp_next_pots"] = v2_info.get("opp_next_pots")
+                        r["bad_opp"] = bool(v2_info.get("bad_opp", False))
             screen_other = []
             for idx_s in np.argsort(screen)[::-1]:
                 if int(idx_s) in top_set:
@@ -1089,7 +1191,7 @@ class ShotPlanner:
                 if len(screen_other) >= 15:
                     break
             return {
-                "strategy": self.strategy,
+                "strategy": self.strategy,  # caller may prefix with shotnet
                 "stage_counts": stage_counts,
                 "n_screen_evaluated": len(screen),
                 "n_robust_evaluated": len(top),

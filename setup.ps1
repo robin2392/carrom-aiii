@@ -237,14 +237,17 @@ for pkg, purpose in [
     except ImportError:
         print(f"  [MISSING OPTIONAL] {pkg} - {purpose}")
 
-settings_path = pathlib.Path("data/settings.json")
+settings_path = pathlib.Path("settings.json")
+if not settings_path.exists():
+    settings_path = pathlib.Path("data/settings.json")
 if settings_path.exists():
     s = json.loads(settings_path.read_text(encoding="utf-8"))
     has_key = bool(os.environ.get("DAYTONA_API_KEY") or s.get("daytona_api_key"))
-    if not has_key and not s.get("play_only", False):
-        print("  [MISSING OPTIONAL] DAYTONA_API_KEY not set (needed only if play_only=false and cloud_backend='daytona')")
+    local_mode = str(s.get("learn_mode", "local")).lower() != "cloud"
+    if local_mode or s.get("play_only", False):
+        print("  [INFO] DAYTONA_API_KEY not needed (local learning or play_only=true)")
     elif not has_key:
-        print("  [INFO] DAYTONA_API_KEY not set (OK while play_only=true or using --no-learn)")
+        print("  [MISSING OPTIONAL] DAYTONA_API_KEY not set (needed only if play_only=false and cloud_backend='daytona')")
 '@
     $optCheck | & $VenvPython -
 
